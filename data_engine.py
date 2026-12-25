@@ -685,47 +685,59 @@ def _replace_decks(decks):
             _insert_cards(_conn, deck_id, deck["cards"])
 
 # --- MARKDOWN PARSER (FINAL ROBUST VERSION) ---
+_CODE = re.compile(r'```([\s\S]*?)```|`([^`\n]+)`')
+# As in standard Markdown, the markers must touch the text: "2 * 3 * 4" isn't italic
+_STYLES = {
+    "b": re.compile(r'\*\*(?=\S)(.+?)(?<=\S)\*\*(?!\*)'),
+    "i": re.compile(r'(?<!\*)\*(?=[^\s*]|\*\*\S)(.+?)(?<=[^\s*])\*(?!\*)'),
+    "s": re.compile(r'~~(?=\S)(.+?)(?<=\S)~~'),
+}
+
+def _style_text(text, tags=("b", "i", "s")):
+    """Styles are nested, never overlapping. Pango rejects "<b>a <i>b</b> c</i>"."""
+    result, position = [], 0
+    matches = {tag: _STYLES[tag].search(text) for tag in tags}
+    while True:
+        for tag, match in matches.items():
+            if match and match.start() < position: matches[tag] = _STYLES[tag].search(text, position)
+        found = [tag for tag in tags if matches[tag]]
+        if not found: break
+        tag = min(found, key=lambda t: matches[t].start())
+        match = matches[tag]
+        inside = _style_text(match.group(1), [t for t in tags if t != tag])
+        result += [text[position:match.start()], f"<{tag}>{inside}</{tag}>"]
+        position = match.end()
+    return "".join(result) + text[position:]
+
 def format_text(text):
+    """Converts a card's Markdown to Pango markup. The result is always valid, whatever the text is."""
     if not text: return ""
-    
+
     # 1. Escape HTML first (Critical for Pango)
-    text = html.escape(text)
+    text = html.escape(text.replace("\0", ""))
 
-    # 2. Helper function to process code blocks
-    def code_block_replacer(match):
-        content = match.group(1)
-        
-        if re.match(r'^\w+\s*\n', content):
-            parts = content.split('\n', 1)
-            if len(parts) > 1:
-                content = parts[1] # Keep everything after the first line
-        
-        return f'\n<span font_family="monospace" background="#303030" foreground="#eeeeee" size="small"> {content} </span>\n'
+    # 2. Take the code out, so that the styles below don't change it. "\0" marks its place.
+    code = []
+    def take_out(match):
+        block, inline = match.groups()
+        if inline:
+            code.append(f'<span font_family="monospace" background="#3d3d3d" foreground="#f2f2f2"> {inline} </span>')
+        else:
+            block = re.sub(r'^[\w+#.-]+[ \t]*\n', '', block) # The language, as in ```python
+            code.append(f'\n<span font_family="monospace" background="#303030" foreground="#eeeeee" size="small"> {block} </span>\n')
+        return "\0"
+    text = _CODE.sub(take_out, text)
 
-    # 3. Apply the Code Block Regex
-    text = re.sub(r'```([\s\S]*?)```', code_block_replacer, text)
+    # 3. Headers, bold, italic and strikethrough, which can't continue on the next line
+    lines = []
+    for line in text.split("\n"):
+        size = next((size for prefix, size in (("# ", "x-large"), ("## ", "large")) if line.startswith(prefix)), None)
+        if size: lines.append(f'<span size="{size}" weight="bold">{_style_text(line.split(" ", 1)[1])}</span>')
+        else: lines.append(_style_text(line))
 
-    # 4. Inline Code (`...`)
-    text = re.sub(
-        r'`([^`\n]+)`', 
-        r'<span font_family="monospace" background="#3d3d3d" foreground="#f2f2f2"> \1 </span>', 
-        text
-    )
-
-    # 5. Bold (**...**)
-    text = re.sub(r'\*\*(.*?)\*\*', r'<b>\1</b>', text)
-
-    # 6. Italic (*...*)
-    text = re.sub(r'\*(?!\*)(.*?)\*', r'<i>\1</i>', text)
-
-    # 7. Strikethrough (~~...~~)
-    text = re.sub(r'~~(.*?)~~', r'<s>\1</s>', text)
-
-    # 8. Headers (# ...)
-    text = re.sub(r'^# (.*?)$', r'<span size="x-large" weight="bold">\1</span>', text, flags=re.MULTILINE)
-    text = re.sub(r'^## (.*?)$', r'<span size="large" weight="bold">\1</span>', text, flags=re.MULTILINE)
-    
-    return text
+    # 4. Put the code back
+    pieces = iter(code)
+    return re.sub("\0", lambda match: next(pieces), "\n".join(lines))
 
 # --- IMPORTERS ---
 def _parse_csv(text):

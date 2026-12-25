@@ -51,10 +51,10 @@ Built with Python and GTK4/LibAdwaita, it offers a clean, native, and fully adap
 #### Option 1: AppImage (Universal)
 Runs on most Linux distributions (Ubuntu, Fedora, Mint, Arch, etc.).
 
-1. **Download** the `FlipStack-1.0.0-x86_64.AppImage` from the **[Releases](../../releases)** page.
+1. **Download** the latest AppImage from the **[Releases](../../releases)** page.
 2. **Make it executable:**
    * *Right-click file → Properties → Permissions → Check "Allow executing file as program"*
-   * *Or run via terminal:* `chmod +x FlipStack-1.0.0-x86_64.AppImage`
+   * *Or run via terminal:* `chmod +x FlipStack-*.AppImage`
 3. **Double-click to launch!**
 
 > **💡 Pro Tip:** If you want FlipStack to appear in your system menu/launcher with the correct icon, we recommend installing **[AppImageLauncher](https://github.com/TheAssassin/AppImageLauncher)**. It will automatically detect and integrate the AppImage for you.
@@ -62,10 +62,10 @@ Runs on most Linux distributions (Ubuntu, Fedora, Mint, Arch, etc.).
 #### Option 2: Flatpak Bundle (Advanced)
 *Note: We are currently submitting FlipStack to Flathub! In the meantime, you can install the standalone bundle.*
 
-1. **Download** the `FlipStack.flatpak` file from the **[Releases](../../releases)** page.
+1. **Download** the latest `.flatpak` file from the **[Releases](../../releases)** page.
 2. **Install via terminal:**
 ```bash
-   flatpak install --user FlipStack.flatpak
+   flatpak install --user FlipStack-*.flatpak
 ```
 
 ## 📦 Dependencies
@@ -101,7 +101,7 @@ sudo dnf install python3-gobject gtk4 libadwaita speech-dispatcher
 
 3. **Install Python requirements:**
 ```bash
-   pip install -r requirements.txt
+   pip install -r Requirements
 ```
 or 
 ```bash
@@ -151,4 +151,4 @@ Contributions are welcome! If you find a bug, want to add a feature, or improve 
 
 ## 📄 License
 
-Distributed under the MIT License. See LICENSE for more information.
+Distributed under the MIT License. See `License` for more information.

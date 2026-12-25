@@ -251,6 +251,13 @@ class WindowTest(DataTest):
             row.activate()
         self.assertEqual(self.result_rows(win), ["[Cards]"] + [f"q{i}" for i in range(250)])
 
+    def test_cards_never_show_the_previous_text(self):
+        session = self.study({"front": "first"}, {"front": "**a *b** c*"})
+        self.assertEqual(session.lbl_front.get_text(), "first")
+        self.rate(session, 3)
+        session.finish_pending_rating()
+        self.assertEqual(session.lbl_front.get_text(), "a *b c*")
+
     def test_only_the_current_screen_is_kept(self):
         decks = [self.make_deck(f"Deck {i}") for i in range(3)]
         win = self.open_window()

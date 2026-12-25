@@ -39,7 +39,7 @@ cp assets/icons/io.github.dagaza.FlipStack.svg AppDir/usr/share/icons/hicolor/sc
 sed -i 's|^Exec=.*|Exec=AppRun|' AppDir/usr/share/applications/io.github.dagaza.FlipStack.desktop
 # --------------------------------
 
-export VERSION="1.0.0"
+export VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)
 
 # =========================================================
 # PHASE 1: PRE-BUNDLING (Manual)
@@ -50,8 +50,11 @@ cp $(which python3) AppDir/usr/bin/python3
 mkdir -p AppDir/usr/lib
 cp -r /usr/lib/python3.12 AppDir/usr/lib/
 
-DYNLOAD_DIR=$(python3 -c "import _csv; import os; print(os.path.dirname(_csv.__file__))")
+DYNLOAD_DIR=$(python3 -c "import sysconfig; print(sysconfig.get_config_var('DESTSHARED'))")
 if [ -d "$DYNLOAD_DIR" ]; then cp -r "$DYNLOAD_DIR" AppDir/usr/lib/python3.12/; else cp -r /usr/lib/python3.12/lib-dynload AppDir/usr/lib/python3.12/; fi
+
+# Not used by the app, and it needs Tk to be installed on the build machine
+rm -f AppDir/usr/lib/python3.12/lib-dynload/_tkinter*.so
 
 mkdir -p AppDir/usr/lib/girepository-1.0
 if [ -d "/usr/lib/x86_64-linux-gnu/girepository-1.0" ]; then cp -r /usr/lib/x86_64-linux-gnu/girepository-1.0/* AppDir/usr/lib/girepository-1.0/; fi
@@ -71,6 +74,10 @@ echo "🎨 Bundling Theme Resources..."
 mkdir -p AppDir/usr/share/icons
 cp -r /usr/share/icons/Adwaita AppDir/usr/share/icons/
 cp -r /usr/share/icons/hicolor AppDir/usr/share/icons/
+
+# File types. Without these, SVG icons aren't recognized and none are shown.
+mkdir -p AppDir/usr/share/mime
+cp /usr/share/mime/mime.cache AppDir/usr/share/mime/
 
 echo "🎨 Bundling GTK 4 Resources..."
 mkdir -p AppDir/usr/share/gtk-4.0
@@ -160,7 +167,7 @@ APPDIR="$(dirname "$(readlink -f "${0}")")"
 export PATH="$APPDIR/usr/bin:$PATH"
 export PYTHONHOME="$APPDIR/usr"
 export PYTHONPATH="$APPDIR/usr/lib/python3.12:$APPDIR/usr/lib/python3.12/lib-dynload:$APPDIR/usr/lib/python3.12/site-packages:$PYTHONPATH"
-export XDG_DATA_DIRS="$APPDIR/usr/share:$XDG_DATA_DIRS"
+export XDG_DATA_DIRS="$APPDIR/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 export GSETTINGS_SCHEMA_DIR="$APPDIR/usr/share/glib-2.0/schemas:$GSETTINGS_SCHEMA_DIR"
 export GI_TYPELIB_PATH="$APPDIR/usr/lib/girepository-1.0:$GI_TYPELIB_PATH"
 export LD_LIBRARY_PATH="$APPDIR/usr/lib:$APPDIR/usr/lib/x86_64-linux-gnu:$LD_LIBRARY_PATH"
@@ -182,7 +189,7 @@ export GDK_PIXBUF_MODULE_FILE="$APPDIR/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cac
 
 # PROBE
 echo "🔍 Checking Schema..."
-if [ -f "$GSETTINGS_SCHEMA_DIR/gschemas.compiled" ]; then
+if [ -f "$APPDIR/usr/share/glib-2.0/schemas/gschemas.compiled" ]; then
     echo "✅ Schema file exists."
     # Check if our key exists
     if gsettings list-keys org.gnome.desktop.interface | grep -q color-scheme; then
@@ -204,6 +211,6 @@ chmod +x AppDir/AppRun
 echo "📦 Phase 4: Packing AppImage..."
 
 # We must use appimagetool explicitly now
-./appimagetool-x86_64.AppImage AppDir FlipStack-x86_64.AppImage
+./appimagetool-x86_64.AppImage AppDir "FlipStack-$VERSION-x86_64.AppImage"
 
-echo "🎉 Success! Created FlipStack-1.0.0-x86_64.AppImage"
+echo "🎉 Success! Created FlipStack-$VERSION-x86_64.AppImage"

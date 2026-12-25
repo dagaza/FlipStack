@@ -1180,7 +1180,7 @@ class FlipStackWindow(Adw.ApplicationWindow):
             "• <b>Standard:</b> Spaced Repetition (Leitner system) for efficient retention.\n• <b>Cram:</b> Review all cards instantly.\n• <b>Reverse:</b> Flip Question/Answer sides.")
         
         add_section("📊 Grading", 
-            "• <b>Good (Green):</b> Card returns later.\n• <b>Hard (Yellow):</b> Card returns sooner.\n• <b>Miss (Red):</b> Card returns tomorrow.")
+            "• <b>Good (Green):</b> Card returns later.\n• <b>Hard (Yellow):</b> Card returns sooner.\n• <b>Miss (Red):</b> Card starts over, and is due again today.")
         
         # Combined Gestures & Keyboard for Mobile/Desktop context
         add_section("👆 Controls and Gestures", 
@@ -1266,5 +1266,8 @@ class FlipStackApp(Adw.Application):
                 win = LibraryErrorWindow(self, e)
         win.present()
 
+def main():
+    return FlipStackApp().run(sys.argv)
+
 if __name__ == "__main__":
-    sys.exit(FlipStackApp().run(sys.argv))
+    sys.exit(main())

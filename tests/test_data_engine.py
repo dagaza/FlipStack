@@ -10,7 +10,9 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from random import Random
 from unittest import mock
+from xml.etree import ElementTree
 
 from support import DATA_HOME, ROOT, DataTest, db, read, snapshot, write
 
@@ -180,6 +182,33 @@ class Reviews(DataTest):
         self.assertEqual(db.load_deck(deck), [card])
         self.assertEqual(db.get_deck_history(deck), [])
 
+
+class CardText(DataTest):
+    def test_styles(self):
+        for text, markup in (
+            ("**b** *i* ~~s~~", "<b>b</b> <i>i</i> <s>s</s>"),
+            ("***both*** **a *b* c**", "<b><i>both</i></b> <b>a <i>b</i> c</b>"),
+            ("**a *b** c*", "<b>a *b</b> c*"),
+            ("2 * 3 * 4, f(*args, **kwargs)", "2 * 3 * 4, f(*args, **kwargs)"),
+            ("# A *b*\n## C\n#d", '<span size="x-large" weight="bold">A <i>b</i></span>\n<span size="large" weight="bold">C</span>\n#d'),
+            ("<b> & **<i>**", "&lt;b&gt; &amp; <b>&lt;i&gt;</b>"),
+            ("*a\nb*", "*a\nb*"),
+            ("", ""),
+        ):
+            self.assertEqual(db.format_text(text), markup)
+
+    def test_code_is_shown_as_it_is(self):
+        for text, code in (("`*args, **kwargs`", " *args, **kwargs "), ("```python\n# a\nx = 2**3**4 ~~\n```", " # a\nx = 2**3**4 ~~\n "),
+                           ("```c++\nint *p, *q;```", " int *p, *q; "), ("**see `a*b*`**", " a*b* ")):
+            self.assertIn(f">{code}</span>", db.format_text(text))
+
+    def test_markup_is_always_valid(self):
+        random = Random(1)
+        parts = ["*", "**", "***", "~~", "`", "```", "# ", "\n", " ", "a", "&", "<", "'", "\0", "é"]
+        for _ in range(3000):
+            text = "".join(random.choice(parts) for _ in range(random.randint(1, 14)))
+            ElementTree.fromstring(f"<markup>{db.format_text(text)}</markup>")
+        db.format_text("*a " * 2000 + "**b" * 2000) # Doesn't fail on very long lines
 
 class Settings(DataTest):
     def test_damaged_file_is_kept(self):
@@ -356,6 +385,11 @@ class Export(DataTest):
 
 
 class Packaging(unittest.TestCase):
+    def test_versions_match(self):
+        version = read(os.path.join(ROOT, "pyproject.toml")).decode().split('version = "')[1].split('"')[0]
+        releases = ElementTree.fromstring(read(os.path.join(ROOT, "io.github.dagaza.FlipStack.metainfo.xml"))).find("releases")
+        self.assertEqual(releases[0].get("version"), version)
+
     def test_every_module_is_installed(self):
         # A module missing from this list would make the AppImage crash at startup
         config = read(os.path.join(ROOT, "pyproject.toml")).decode()
