@@ -25,6 +25,10 @@ python3 -m pip install . --target="$REPO_ROOT/AppDir/usr/lib/python3.12/site-pac
 
 # 5. ASSETS
 echo "🎨 Setting up assets..."
+# The app looks for its sounds and logo next to its Python files
+APP_ASSETS="AppDir/usr/lib/python3.12/site-packages/assets"
+mkdir -p "$APP_ASSETS"
+cp -r assets/sounds assets/icons "$APP_ASSETS/"
 mkdir -p AppDir/usr/share/applications
 mkdir -p AppDir/usr/share/icons/hicolor/scalable/apps
 cp io.github.dagaza.FlipStack.desktop AppDir/usr/share/applications/

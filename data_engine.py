@@ -10,20 +10,26 @@ import sqlite3
 import re
 import tempfile
 import sys
+import filecmp
+from urllib.parse import unquote
 
 # --- PATH CONFIGURATION ---
 
-# 1. Detect if we are running as a Flatpak or standard Linux install
-if os.environ.get("FLATPAK_ID") or os.environ.get("XDG_DATA_HOME"):
-    # PRODUCTION MODE
-    # Uses standard Linux data paths (e.g. ~/.var/app/io.github.dagaza.FlipStack/data/flipstack)
-    base_data = os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share"))
-    BASE_DIR = os.path.join(base_data, "flipstack")
-else:
-    # DEV / GITHUB MODE
-    # Uses a local folder 'user_data' inside your project so you don't pollute your hard drive
-    PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
-    BASE_DIR = os.path.join(PROJECT_ROOT, "user_data")
+# 1. Decide where user data lives
+def _resolve_base_dir():
+    """
+    Installed copies (Flatpak, or a read-only location such as a mounted AppImage)
+    use the standard Linux data path, e.g. ~/.local/share/flipstack. A writable source
+    checkout uses a local 'user_data' folder, so development doesn't touch real data.
+    """
+    project_root = os.path.dirname(os.path.abspath(__file__))
+    installed = any(os.environ.get(v) for v in ("FLATPAK_ID", "XDG_DATA_HOME"))
+    if installed or not os.access(project_root, os.W_OK):
+        base_data = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+        return os.path.join(base_data, "flipstack")
+    return os.path.join(project_root, "user_data")
+
+BASE_DIR = _resolve_base_dir()
 
 # 2. Define Sub-folders based on that Base Directory
 DATA_DIR = os.path.join(BASE_DIR, "decks")       # <--- JSON files go here
@@ -34,9 +40,6 @@ BACKUP_DIR = os.path.join(BASE_DIR, "backups")
 for d in [BASE_DIR, DATA_DIR, ASSETS_DIR, BACKUP_DIR]:
     os.makedirs(d, exist_ok=True)
 
-DATA_DIR = os.path.join(BASE_DIR, "decks")
-ASSETS_DIR = os.path.join(BASE_DIR, "assets")
-BACKUP_DIR = os.path.join(BASE_DIR, "backups")
 STATS_FILE = os.path.join(BASE_DIR, "stats.json")
 SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
 HISTORY_FILE = os.path.join(BASE_DIR, "history.json")
@@ -44,73 +47,103 @@ CATEGORIES_FILE = os.path.join(BASE_DIR, "categories.json")
 DECK_META_FILE = os.path.join(BASE_DIR, "deck_meta.json")
 COLORS_FILE = os.path.join(BASE_DIR, "deck_colors.json")
 
-# Ensure directories exist
-for d in [BASE_DIR, DATA_DIR, ASSETS_DIR, BACKUP_DIR]:
-    if not os.path.exists(d):
-        os.makedirs(d)
+# --- SAFE FILE ACCESS ---
+# Every JSON file goes through these two helpers:
+#  * _write_json never leaves a half-written file behind, even if we crash mid-save.
+#  * _read_json never lets damaged data be silently overwritten by the next save.
+
+_damaged_files = {}  # path -> already shown to the user?
+
+def _write_json(path, data, indent=None):
+    """Writes to a temporary file first, then swaps it into place in one step."""
+    path = os.path.realpath(path)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".saving-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=indent)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, os.stat(path).st_mode & 0o777 if os.path.exists(path) else 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp): os.remove(tmp)
+        raise
+
+def _read_json(path, default):
+    """
+    Returns the file's content, or `default` if it doesn't exist.
+    A damaged file is copied aside before `default` is returned, so a later save
+    can't destroy it. Other errors (e.g. no permission) are raised: callers that
+    are about to save must not mistake "can't read" for "empty".
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, type(default)): return data
+    except FileNotFoundError:
+        return default
+    except ValueError:  # Invalid JSON or invalid UTF-8
+        pass
+    _keep_damaged_copy(path)
+    return default
+
+def _read_json_or_default(path, default):
+    """For display only: anything unreadable is shown as `default`."""
+    try:
+        return _read_json(path, default)
+    except OSError as e:
+        print(f"Could not read {path}: {e}")
+        return default
+
+def _keep_damaged_copy(path):
+    copy, n = f"{path}.damaged", 1
+    while os.path.exists(copy) and not file_is_identical(path, copy):
+        n += 1
+        copy = f"{path}.damaged{n}"
+    if not os.path.exists(copy): shutil.copy2(path, copy)
+    _damaged_files.setdefault(path, False)
+
+def take_damaged_file_names():
+    """Names of damaged files the user hasn't been told about yet."""
+    new = [p for p, shown in _damaged_files.items() if not shown]
+    for p in new: _damaged_files[p] = True
+    return [os.path.basename(p) for p in new]
 
 # --- Settings ---
 def load_settings():
     default = {"sound_enabled": True}
-    if not os.path.exists(SETTINGS_FILE): return default
-    try:
-        with open(SETTINGS_FILE, "r") as f:
-            return {**default, **json.load(f)}
-    except: return default
+    return {**default, **_read_json_or_default(SETTINGS_FILE, {})}
 
 def save_settings(settings):
-    with open(SETTINGS_FILE, "w") as f:
-        json.dump(settings, f)
+    _write_json(SETTINGS_FILE, settings)
 
 # --- Categories ---
+def _with_default_category(cats):
+    return cats if "Uncategorized" in cats else ["Uncategorized"] + cats
+
 def get_categories():
-    if not os.path.exists(CATEGORIES_FILE):
-        return ["Uncategorized"]
-    try:
-        with open(CATEGORIES_FILE, "r") as f:
-            cats = json.load(f)
-            if "Uncategorized" not in cats:
-                cats.insert(0, "Uncategorized")
-            return cats
-    except:
-        return ["Uncategorized"]
+    return _with_default_category(_read_json_or_default(CATEGORIES_FILE, []))
 
 def add_category(name):
-    cats = get_categories()
+    cats = _with_default_category(_read_json(CATEGORIES_FILE, []))
     if name not in cats:
         cats.append(name)
-        with open(CATEGORIES_FILE, "w") as f:
-            json.dump(cats, f)
+        _write_json(CATEGORIES_FILE, cats)
 
 def delete_category(name):
     if name == "Uncategorized": return
-    cats = get_categories()
+    cats = _with_default_category(_read_json(CATEGORIES_FILE, []))
     if name in cats:
         cats.remove(name)
-        with open(CATEGORIES_FILE, "w") as f:
-            json.dump(cats, f)
+        _write_json(CATEGORIES_FILE, cats)
 
 def get_deck_category(filename):
-    meta = {}
-    if os.path.exists(DECK_META_FILE):
-        try:
-            with open(DECK_META_FILE, "r") as f:
-                meta = json.load(f)
-        except:
-            pass
-    return meta.get(filename, "Uncategorized")
+    return _read_json_or_default(DECK_META_FILE, {}).get(filename, "Uncategorized")
 
 def set_deck_category(filename, category):
-    meta = {}
-    if os.path.exists(DECK_META_FILE):
-        try:
-            with open(DECK_META_FILE, "r") as f:
-                meta = json.load(f)
-        except:
-            pass
+    meta = _read_json(DECK_META_FILE, {})
     meta[filename] = category
-    with open(DECK_META_FILE, "w") as f:
-        json.dump(meta, f)
+    _write_json(DECK_META_FILE, meta)
 
 # --- Global Search & Tags ---
 def search_global(query):
@@ -173,18 +206,17 @@ def get_cards_by_tag(tag):
     return virtual_deck
 
 # --- Asset Handling ---
-def save_asset(source_path):
+def save_asset(source_path, name=None):
     """
-    Copies a user-selected file to the internal ASSETS_DIR.
-    1. Preserves the original filename if possible.
-    2. If a file with that name exists, appends a counter (image.png -> image_1.png).
-    3. Returns the FINAL filename used.
+    Copies a file into ASSETS_DIR and returns the FINAL filename used.
+    1. Keeps the original filename (or `name`, if given) when possible.
+    2. If a different file already has that name, appends a counter (image_1.png).
     """
     if not source_path or not os.path.exists(source_path):
         return None
 
-    # 1. Get the original filename (e.g., "my_photo.jpg")
-    original_filename = os.path.basename(source_path)
+    # 1. Get the filename (e.g., "my_photo.jpg")
+    original_filename = os.path.basename(name or source_path)
     name_part, extension = os.path.splitext(original_filename)
 
     # 2. Basic cleanup (remove characters that break Linux filesystems)
@@ -195,39 +227,26 @@ def save_asset(source_path):
     final_filename = f"{safe_name}{extension}"
     destination_path = os.path.join(ASSETS_DIR, final_filename)
 
-    # 3. Collision Detection (The "Smart" part)
-    counter = 1
-    while os.path.exists(destination_path):
-        # Check if it's actually the exact same file (optimization)
-        # If the file in the folder is identical to the new one, we can just reuse it!
-        # (This prevents duplicating "icon.png" 50 times if the user re-imports it)
-        try:
+    try:
+        # 3. Collision Detection: reuse an identical file, otherwise pick a new name
+        counter = 1
+        while os.path.exists(destination_path):
             if file_is_identical(source_path, destination_path):
                 return final_filename
-        except:
-            pass # If comparison fails, just rename to be safe
+            final_filename = f"{safe_name}_{counter}{extension}"
+            destination_path = os.path.join(ASSETS_DIR, final_filename)
+            counter += 1
 
-        # If different, try new name: "my_photo_1.jpg"
-        final_filename = f"{safe_name}_{counter}{extension}"
-        destination_path = os.path.join(ASSETS_DIR, final_filename)
-        counter += 1
-
-    # 4. Perform the Copy
-    try:
+        # 4. Perform the Copy
         shutil.copy2(source_path, destination_path)
         return final_filename
-    except Exception as e:
+    except OSError as e:
         print(f"Error copying asset: {e}")
         return None
 
 def file_is_identical(file1, file2):
-    """Helper to check if two files are effectively the same content."""
-    # Simple check: same size?
-    if os.path.getsize(file1) != os.path.getsize(file2):
-        return False
-    # (Optional) You could do a hash check here for 100% certainty, 
-    # but size is usually a "good enough" proxy for UI speed.
-    return True
+    """True only if both files have exactly the same content."""
+    return filecmp.cmp(file1, file2, shallow=False)
 
 def get_asset_path(filename):
     if not filename: return None
@@ -238,21 +257,37 @@ def get_all_decks():
     if not os.path.exists(DATA_DIR): return []
     return [f for f in os.listdir(DATA_DIR) if f.endswith(".json")]
 
+def _read_deck(filename):
+    """Use this (not load_deck) when the result will be saved back."""
+    return _read_json(os.path.join(DATA_DIR, filename), [])
+
 def load_deck(filename):
-    path = os.path.join(DATA_DIR, filename)
-    try:
-        with open(path, "r") as f:
-            return json.load(f)
-    except:
-        return []
+    return _read_json_or_default(os.path.join(DATA_DIR, filename), [])
+
+def deck_exists(filename):
+    return os.path.exists(os.path.join(DATA_DIR, filename))
 
 def save_deck(filename, cards):
-    with open(os.path.join(DATA_DIR, filename), "w") as f:
-        json.dump(cards, f, indent=2)
+    _write_json(os.path.join(DATA_DIR, filename), cards, indent=2)
+
+def deck_filename(name):
+    """'My Deck!' -> 'my_deck.json'. Empty if no usable characters are left."""
+    safe = "".join([c for c in name if c.isalnum() or c in (' ', '_')]).strip()
+    return f"{safe.lower().replace(' ', '_')}.json" if safe else ""
+
+def deck_display_name(filename):
+    return filename.replace(".json", "").replace("_", " ").title()
 
 def create_empty_deck(name, category="Uncategorized"):
-    safe = "".join([c for c in name if c.isalnum() or c in (' ', '_')]).strip()
-    fname = f"{safe.lower().replace(' ', '_')}.json"
+    """
+    Creates a deck and returns its filename. Never touches an existing deck:
+    if the name is taken, a number is added ('spanish_2.json').
+    """
+    base = (deck_filename(name) or "deck.json")[:-len(".json")]
+    fname, n = f"{base}.json", 1
+    while deck_exists(fname):
+        n += 1
+        fname = f"{base}_{n}.json"
     save_deck(fname, [])
     set_deck_category(fname, category)
     return fname
@@ -261,15 +296,10 @@ def delete_deck(filename):
     path = os.path.join(DATA_DIR, filename)
     if os.path.exists(path):
         os.remove(path)
-    if os.path.exists(HISTORY_FILE):
-        try:
-            with open(HISTORY_FILE, "r") as f:
-                history = json.load(f)
-            new_h = [e for e in history if e.get("deck") != filename]
-            with open(HISTORY_FILE, "w") as f:
-                json.dump(new_h, f, indent=2)
-        except:
-            pass
+    history = _read_json(HISTORY_FILE, [])
+    kept = [e for e in history if e.get("deck") != filename]
+    if len(kept) != len(history):
+        _write_json(HISTORY_FILE, kept, indent=2)
 
 def get_deck_mastery(filename):
     cards = load_deck(filename)
@@ -279,7 +309,7 @@ def get_deck_mastery(filename):
 
 # --- Card Logic ---
 def add_card_to_deck(filename, front, back, image_path=None, audio_path=None, tags=None, hint=None):
-    cards = load_deck(filename)
+    cards = _read_deck(filename)
     img_file = save_asset(image_path) if image_path else None
     aud_file = save_asset(audio_path) if audio_path else None
     
@@ -297,13 +327,12 @@ def add_card_to_deck(filename, front, back, image_path=None, audio_path=None, ta
     save_deck(filename, cards)
 
 def edit_card(filename, card_id, f_txt, b_txt, img_path=None, aud_path=None, tags=None, suspended=False, hint=None):
-    cards = load_deck(filename)
+    if not deck_exists(filename): return
+    cards = _read_deck(filename)
     for c in cards:
         if c["id"] == card_id:
             c["front"] = f_txt
             c["back"] = b_txt
-            if img_path: c["image"] = save_asset(img_path)
-                        
             if img_path:
                 if os.sep in img_path: c["image"] = save_asset(img_path)
                 else: c["image"] = img_path # Keep existing filename
@@ -324,7 +353,8 @@ def edit_card(filename, card_id, f_txt, b_txt, img_path=None, aud_path=None, tag
     save_deck(filename, cards)
 
 def delete_card(filename, cid):
-    cards = load_deck(filename)
+    if not deck_exists(filename): return
+    cards = _read_deck(filename)
     new_c = [c for c in cards if c["id"] != cid]
     save_deck(filename, new_c)
 
@@ -338,49 +368,31 @@ def log_review(deck, rating, sid=None, hint_used=False):
         "session_id": sid,
         "hint_used": hint_used 
     }
-    hist = []
-    if os.path.exists(HISTORY_FILE):
-        try:
-            with open(HISTORY_FILE, "r") as f:
-                hist = json.load(f)
-        except:
-            pass
+    hist = _read_json(HISTORY_FILE, [])
     hist.append(entry)
     if len(hist) > 10000:
         hist = hist[-10000:]
-    with open(HISTORY_FILE, "w") as f:
-        json.dump(hist, f, indent=2)
-        f.flush()
-        os.fsync(f.fileno())
+    _write_json(HISTORY_FILE, hist, indent=2)
 
 def get_deck_history(filename):
-    if not os.path.exists(HISTORY_FILE): return []
-    try:
-        with open(HISTORY_FILE, "r") as f:
-            data = json.load(f)
-            return [d for d in data if d["deck"] == filename]
-    except:
-        return []
+    return [d for d in _read_json_or_default(HISTORY_FILE, []) if d.get("deck") == filename]
 
 def get_heatmap_data():
-    if not os.path.exists(HISTORY_FILE): return {}
-    try:
-        with open(HISTORY_FILE, "r") as f:
-            history = json.load(f)
-        data = {}
-        for h in history:
-            ts = h.get("timestamp", h.get("date"))
-            if not ts: continue
-            day = ts.split("T")[0]
-            data[day] = data.get(day, 0) + 1
-        return data
-    except:
-        return {}
+    data = {}
+    for h in _read_json_or_default(HISTORY_FILE, []):
+        ts = h.get("timestamp", h.get("date"))
+        if not ts: continue
+        day = ts.split("T")[0]
+        data[day] = data.get(day, 0) + 1
+    return data
 
 # UPDATED: Added hint_used param
 def update_card_progress(filename, card_id, rating, session_id=None, hint_used=False):
+    # The deck may have been renamed or deleted while its session was still open.
+    # Saving here would bring it back as an empty "ghost" deck.
+    if not deck_exists(filename): return False
+    cards = _read_deck(filename)
     log_review(filename, rating, session_id, hint_used)
-    cards = load_deck(filename)
     leech_alert = False
     
     for c in cards:
@@ -405,14 +417,109 @@ def update_card_progress(filename, card_id, rating, session_id=None, hint_used=F
     update_streak()
     return leech_alert
 
+# --- Backup & Restore ---
+BACKUP_MANIFEST = "flipstack-backup.json"
+_BACKUP_FILES = [STATS_FILE, SETTINGS_FILE, HISTORY_FILE, CATEGORIES_FILE, DECK_META_FILE, COLORS_FILE]
+_BACKUP_DIRS = [DATA_DIR, ASSETS_DIR]
+
 def create_backup():
+    """Saves decks, media, history, categories and settings. Returns the ZIP path, or None."""
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    zip_name = os.path.join(BACKUP_DIR, f"flipstack_backup_{ts}")
+    zip_path, n = os.path.join(BACKUP_DIR, f"flipstack_backup_{ts}.zip"), 1
+    while os.path.exists(zip_path):
+        n += 1
+        zip_path = os.path.join(BACKUP_DIR, f"flipstack_backup_{ts}_{n}.zip")
+    tmp = zip_path + ".tmp"
     try:
-        shutil.make_archive(zip_name, 'zip', root_dir='.', base_dir=DATA_DIR)
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as z:
+            z.writestr(BACKUP_MANIFEST, json.dumps({"version": 1}))
+            for path in _BACKUP_FILES:
+                if os.path.exists(path): z.write(path, os.path.basename(path))
+            for folder in _BACKUP_DIRS:
+                for name in sorted(os.listdir(folder)):
+                    path = os.path.join(folder, name)
+                    if os.path.isfile(path) and not name.startswith(".saving-"):
+                        z.write(path, f"{os.path.basename(folder)}/{name}")
+        os.replace(tmp, zip_path)
+        return zip_path
+    except Exception as e:
+        print(f"Backup failed: {e}")
+        if os.path.exists(tmp): os.remove(tmp)
+        return None
+
+def _files_to_restore(z):
+    """
+    Returns ({ZIP entry: path relative to BASE_DIR}, is_full_backup), ignoring
+    anything unexpected.
+    Backups made before the manifest existed only contain decks, stored under
+    whatever folder the app was started from.
+    """
+    names = z.namelist()
+    if BACKUP_MANIFEST not in names:
+        old_decks = {n: re.search(r"(?:^|/)decks/([^/]+\.json)$", n) for n in names}
+        return {n: f"decks/{m.group(1)}" for n, m in old_decks.items() if m}, False
+
+    top_level = {os.path.basename(p) for p in _BACKUP_FILES}
+    folders = {os.path.basename(p) for p in _BACKUP_DIRS}
+    wanted = {}
+    for n in names:
+        folder, _, name = n.rpartition("/")
+        if n in top_level or (folder in folders and name not in ("", ".", "..")):
+            wanted[n] = n
+    return wanted, True
+
+def restore_backup(zip_path):
+    """
+    Restores a backup ZIP. A full backup replaces the current data; an old
+    decks-only backup puts its decks back and leaves everything else alone.
+    The current data is always backed up first. Returns True on success, and
+    leaves the current data as it was on failure.
+    """
+    staging = None
+    swapped = []  # (live path, where the previous version was moved to, or None)
+    try:
+        with zipfile.ZipFile(zip_path) as z:
+            wanted, is_full = _files_to_restore(z)
+            if not wanted or z.testzip() is not None: return False
+            if not create_backup(): return False
+
+            staging = tempfile.mkdtemp(dir=BASE_DIR, prefix=".restoring-")
+            new_root, old_root = os.path.join(staging, "new"), os.path.join(staging, "old")
+            for sub in ("decks", "assets"):
+                os.makedirs(os.path.join(new_root, sub))
+                os.makedirs(os.path.join(old_root, sub))
+            for entry, rel in wanted.items():
+                with z.open(entry) as src, open(os.path.join(new_root, rel), "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+
+        if is_full:
+            # Whole folders are swapped, so items missing from the backup go away
+            targets = [os.path.basename(p) for p in _BACKUP_DIRS + _BACKUP_FILES]
+            for sub in ("decks", "assets"): os.rmdir(os.path.join(old_root, sub))
+        else:
+            targets = list(dict.fromkeys(wanted.values()))
+
+        for rel in targets:
+            live, new, old = (os.path.join(r, rel) for r in (BASE_DIR, new_root, old_root))
+            had_previous = os.path.exists(live)
+            if had_previous: os.rename(live, old)
+            swapped.append((live, old if had_previous else None))
+            if os.path.exists(new): os.rename(new, live)
+        _damaged_files.clear()
         return True
-    except:
+    except Exception as e:
+        print(f"Restore failed: {e}")
+        try:
+            for live, old in reversed(swapped):
+                if os.path.isdir(live): shutil.rmtree(live)
+                elif os.path.exists(live): os.remove(live)
+                if old: os.rename(old, live)
+        except OSError as undo_error:
+            print(f"Could not undo the restore: {undo_error}. Previous data kept in {staging}")
+            staging = None # Don't clean up: it holds the only live copy of the old files
         return False
+    finally:
+        if staging: shutil.rmtree(staging, ignore_errors=True)
 
 # --- STATISTICS ENGINE ---
 def log_stats(deck_name, rating):
@@ -459,13 +566,10 @@ def get_stats_history(deck_name):
 
 # --- Utils ---
 def load_stats():
-    if not os.path.exists(STATS_FILE): return {"streak": 0, "last_study_date": None}
-    try:
-        with open(STATS_FILE, "r") as f: return json.load(f)
-    except: return {"streak": 0, "last_study_date": None}
+    return {"streak": 0, "last_study_date": None, **_read_json_or_default(STATS_FILE, {})}
 
 def save_stats(stats):
-    with open(STATS_FILE, "w") as f: json.dump(stats, f)
+    _write_json(STATS_FILE, stats)
 
 def update_streak():
     stats = load_stats()
@@ -566,22 +670,35 @@ def import_csv(path, name):
         return True
     return False
 
+def _import_anki_media(extracted_dir):
+    """
+    Copies the package's media into ASSETS_DIR and returns {name in package: saved name}.
+    The names come from an untrusted file, so any folder part ('../../x') is dropped,
+    and existing assets are never overwritten.
+    """
+    saved = {}
+    try:
+        with open(os.path.join(extracted_dir, "media"), "r", encoding="utf-8") as f:
+            media_map = json.load(f)
+        items = list(media_map.items())
+    except (OSError, ValueError, AttributeError):
+        return saved # No media, or a newer format we can't read
+    for key, original in items:
+        if not isinstance(original, str) or os.path.basename(key) != key: continue
+        flat_name = os.path.basename(original.replace("\\", "/"))
+        source = os.path.join(extracted_dir, key)
+        if flat_name in ("", ".", "..") or not os.path.isfile(source): continue
+        final = save_asset(source, flat_name)
+        if final: saved[original] = final
+    return saved
+
 def import_anki_apkg(path, name):
     if not path or not os.path.exists(path): return False
     try:
         with tempfile.TemporaryDirectory() as temp_dir:
             with zipfile.ZipFile(path, 'r') as z:
                 z.extractall(temp_dir)
-            media_map_file = os.path.join(temp_dir, "media")
-            if os.path.exists(media_map_file):
-                try:
-                    with open(media_map_file, "r") as f:
-                        media_map = json.load(f)
-                    for k, v in media_map.items():
-                        src = os.path.join(temp_dir, k)
-                        dst = os.path.join(ASSETS_DIR, v)
-                        if os.path.exists(src): shutil.copy(src, dst)
-                except: pass
+            media_names = _import_anki_media(temp_dir)
             db_path = os.path.join(temp_dir, "collection.anki2")
             if not os.path.exists(db_path): return False
             conn = sqlite3.connect(db_path)
@@ -596,7 +713,11 @@ def import_anki_apkg(path, name):
                     front_raw = fields[0]
                     back_raw = fields[1]
                     img_match = re.search(r'<img src="([^"]+)"', front_raw + back_raw)
-                    image_file = img_match.group(1) if img_match else None
+                    # Only accept images that came with the package
+                    image_file = None
+                    if img_match:
+                        src = html.unescape(img_match.group(1))
+                        image_file = media_names.get(src) or media_names.get(unquote(src))
                     # OLD LINE:
                     # clean_f = re.sub(r'<[^>]+>', '', front_raw).strip()
                     # clean_b = re.sub(r'<[^>]+>', '', back_raw).strip()
@@ -639,49 +760,30 @@ def export_deck_to_json(fname, path):
 def rename_deck(old_filename, new_display_name):
     """
     Renames a deck file and updates all references in history and meta files.
-    Returns the new filename.
+    Returns the new filename, or None if the name is unusable or already taken.
     """
-    # 1. Generate new safe filename
-    safe = "".join([c for c in new_display_name if c.isalnum() or c in (' ', '_')]).strip()
-    new_filename = f"{safe.lower().replace(' ', '_')}.json"
-    
-    if new_filename == old_filename:
-        return old_filename
-        
-    old_path = os.path.join(DATA_DIR, old_filename)
-    new_path = os.path.join(DATA_DIR, new_filename)
-    
-    if os.path.exists(new_path):
-        return None # Prevent overwriting existing deck
-        
+    new_filename = deck_filename(new_display_name)
+    if new_filename == old_filename: return old_filename
+    if not new_filename or deck_exists(new_filename): return None
+
     try:
-        # 2. Rename the actual file
-        os.rename(old_path, new_path)
-        
-        # 3. Update Category Meta (deck_meta.json)
-        if os.path.exists(DECK_META_FILE):
-            with open(DECK_META_FILE, "r") as f:
-                meta = json.load(f)
-            if old_filename in meta:
-                meta[new_filename] = meta.pop(old_filename)
-                with open(DECK_META_FILE, "w") as f:
-                    json.dump(meta, f)
-                    
-        # 4. Update History (history.json)
-        if os.path.exists(HISTORY_FILE):
-            with open(HISTORY_FILE, "r") as f:
-                history = json.load(f)
-            changed = False
-            for entry in history:
-                if entry.get("deck") == old_filename:
-                    entry["deck"] = new_filename
-                    changed = True
-            if changed:
-                with open(HISTORY_FILE, "w") as f:
-                    json.dump(history, f, indent=2)
-                    
+        # Read everything first, so an unreadable file stops us before we change anything
+        meta = _read_json(DECK_META_FILE, {})
+        history = _read_json(HISTORY_FILE, [])
+
+        os.rename(os.path.join(DATA_DIR, old_filename), os.path.join(DATA_DIR, new_filename))
+
+        if old_filename in meta:
+            meta[new_filename] = meta.pop(old_filename)
+            _write_json(DECK_META_FILE, meta)
+
+        entries = [e for e in history if e.get("deck") == old_filename]
+        if entries:
+            for entry in entries: entry["deck"] = new_filename
+            _write_json(HISTORY_FILE, history, indent=2)
+
         return new_filename
-    except Exception as e:
+    except OSError as e:
         print(f"Rename failed: {e}")
         return None
 
@@ -692,29 +794,17 @@ def rename_category(old_name, new_name):
     if old_name == "Uncategorized": return False # Can't rename default
     
     # 1. Update Categories List
-    cats = get_categories()
+    cats = _with_default_category(_read_json(CATEGORIES_FILE, []))
     if old_name in cats:
-        idx = cats.index(old_name)
-        cats[idx] = new_name
-        with open(CATEGORIES_FILE, "w") as f:
-            json.dump(cats, f)
-            
+        cats[cats.index(old_name)] = new_name
+        _write_json(CATEGORIES_FILE, cats)
+
     # 2. Update references in Deck Meta
-    if os.path.exists(DECK_META_FILE):
-        try:
-            with open(DECK_META_FILE, "r") as f:
-                meta = json.load(f)
-            changed = False
-            for filename, cat in meta.items():
-                if cat == old_name:
-                    meta[filename] = new_name
-                    changed = True
-            if changed:
-                with open(DECK_META_FILE, "w") as f:
-                    json.dump(meta, f)
-            return True
-        except:
-            return False
+    meta = _read_json(DECK_META_FILE, {})
+    moved = [f for f, cat in meta.items() if cat == old_name]
+    if moved:
+        for filename in moved: meta[filename] = new_name
+        _write_json(DECK_META_FILE, meta)
     return True
 
 def create_tutorial_deck():
@@ -723,15 +813,13 @@ def create_tutorial_deck():
     # 1. Ensure the Category exists
     add_category("FlipStack Tutorial")
 
-    # 2. Create the empty deck and CAPTURE the sanitized filename
-    # This function returns "welcome_to_flipstack.json"
+    # 2. Don't create it twice (e.g. if the settings file was reset)
+    existing = deck_filename("Welcome to FlipStack")
+    if load_deck(existing):
+        return existing
+
+    # 3. Create the empty deck and CAPTURE the sanitized filename
     deck_name = create_empty_deck("Welcome to FlipStack", "FlipStack Tutorial")
-    
-    # 3. Check if we actually need to populate it
-    # (If cards exist, we assume it's done to avoid duplicates)
-    existing_cards = load_deck(deck_name)
-    if len(existing_cards) > 0:
-        return deck_name
 
     # 4. Add cards using the CORRECT sanitized filename
     

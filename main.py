@@ -122,6 +122,7 @@ class FlipStackWindow(Adw.ApplicationWindow):
         append_menu_item(sec_data, "Import Deck", "win.import_deck", "document-open-symbolic")
         append_menu_item(sec_data, "Export Deck", "win.export_deck", "document-save-symbolic")
         append_menu_item(sec_data, "Backup Data", "win.backup_data", "document-save-as-symbolic")
+        append_menu_item(sec_data, "Restore Backup", "win.restore_backup", "document-revert-symbolic")
         menu_model.append_section(None, sec_data)
 
         # Section 3: Preferences & Help
@@ -260,6 +261,7 @@ class FlipStackWindow(Adw.ApplicationWindow):
             ('import_deck', self.on_import_clicked),
             ('export_deck', self.on_export_clicked),
             ('backup_data', self.on_backup_clicked),
+            ('restore_backup', self.on_restore_clicked),
             ('text_settings', self.on_font_clicked),
             ('help', lambda x: self.show_welcome_dialog())
         ]
@@ -605,12 +607,26 @@ class FlipStackWindow(Adw.ApplicationWindow):
                 row.set_child(box)
                 self.deck_list.append(row)
 
-    # --- SEARCH ---
-    def on_search_toggled(self, btn):
-        reveal = btn.get_active()
-        self.search_revealer.set_reveal_child(reveal)
-        if reveal: self.search_entry.grab_focus()
-        else: self.search_entry.set_text("")
+        for name in db.take_damaged_file_names():
+            self.toast_overlay.add_toast(Adw.Toast.new(f"{name} is damaged and can't be read. A copy was kept next to it."))
+
+    def show_dashboard_silently(self):
+        # Unlike on_dashboard_clicked(), this doesn't force the view to slide
+        # away from the Library on mobile.
+        self.content_stack.set_visible_child_name("dashboard")
+        self.content_page.set_title("Dashboard")
+        self.dash_view.refresh()
+
+    def discard_deck_views(self, fname=None):
+        """Closes open study/edit/stats screens of a deck that was renamed or deleted (or of all decks)."""
+        prefixes = ("study_", "edit_", "stats_")
+        doomed = []
+        for page in list(self.content_stack.get_pages()):
+            name = page.get_name() or ""
+            if name in [p + fname for p in prefixes] if fname else name.startswith(prefixes):
+                doomed.append(page.get_child())
+        if self.content_stack.get_visible_child() in doomed: self.show_dashboard_silently()
+        for child in doomed: self.content_stack.remove(child)
 
     # --- SEARCH ---
     def on_search_toggled(self, btn):
@@ -786,8 +802,12 @@ class FlipStackWindow(Adw.ApplicationWindow):
         
         def on_r(dlg, r):
             if r == "create" and entry.get_text():
-                db.create_empty_deck(entry.get_text(), cats[dd.get_selected()])
+                name = entry.get_text()
+                name_taken = db.deck_exists(db.deck_filename(name))
+                fname = db.create_empty_deck(name, cats[dd.get_selected()])
                 self.refresh_sidebar()
+                if name_taken:
+                    self.toast_overlay.add_toast(Adw.Toast.new(f"That name is taken. Created “{db.deck_display_name(fname)}” instead."))
             dlg.close()
         d.connect("response", on_r)
         d.present()
@@ -819,14 +839,8 @@ class FlipStackWindow(Adw.ApplicationWindow):
             if r=="delete": 
                 db.delete_deck(fname)
                 self.refresh_sidebar()
-                # FIX: Reset the right-hand pane to Dashboard "silently"
-                # We do this manually instead of calling self.on_dashboard_clicked()
-                # because that method forces the view to slide away from the Library on mobile.
-                self.content_stack.set_visible_child_name("dashboard")
-                self.content_page.set_title("Dashboard")
-                
-                if hasattr(self.dash_view, 'refresh'): 
-                    self.dash_view.refresh()
+                self.show_dashboard_silently()
+                self.discard_deck_views(fname)
                 
             dlg.close()
             
@@ -847,11 +861,11 @@ class FlipStackWindow(Adw.ApplicationWindow):
         d.present()
 
     def on_rename_deck(self, fname):
-        clean = fname.replace(".json", "").replace("_", " ").title()
         d = Adw.MessageDialog(heading="Rename Deck", transient_for=self)
         d.add_response("cancel", "Cancel")
         d.add_response("rename", "Rename")
         d.set_response_appearance("rename", Adw.ResponseAppearance.SUGGESTED)
+        entry = Gtk.Entry(text=db.deck_display_name(fname))
         
         # FIX: Pressing Enter triggers the "rename" response
         entry.connect("activate", lambda w: d.response("rename"))
@@ -860,7 +874,11 @@ class FlipStackWindow(Adw.ApplicationWindow):
 
         def on_r(dlg, r):
             if r=="rename" and entry.get_text():
-                db.rename_deck(fname, entry.get_text())
+                new_fname = db.rename_deck(fname, entry.get_text())
+                if not new_fname:
+                    self.toast_overlay.add_toast(Adw.Toast.new("Couldn't rename: that name is taken or can't be used."))
+                elif new_fname != fname:
+                    self.discard_deck_views(fname) # They still point to the old file
                 self.refresh_sidebar()
             dlg.close()
         d.connect("response", on_r)
@@ -991,6 +1009,44 @@ class FlipStackWindow(Adw.ApplicationWindow):
     def on_backup_clicked(self, btn):
         if db.create_backup(): self.toast_overlay.add_toast(Adw.Toast.new("Backup Created"))
         else: self.toast_overlay.add_toast(Adw.Toast.new("Backup Failed"))
+
+    def on_restore_clicked(self, btn):
+        d = Gtk.FileDialog(title="Choose a Backup")
+        f_zip = Gtk.FileFilter(); f_zip.set_name("FlipStack Backup"); f_zip.add_pattern("*.zip")
+        filters = Gio.ListStore.new(Gtk.FileFilter); filters.append(f_zip)
+        d.set_filters(filters)
+        d.set_initial_folder(Gio.File.new_for_path(db.BACKUP_DIR))
+        def on_open(d, res):
+            try: f = d.open_finish(res)
+            except GLib.Error: return # Cancelled
+            if f and f.get_path(): self.confirm_restore(f.get_path())
+        d.open(self, None, on_open)
+
+    def confirm_restore(self, path):
+        d = Adw.MessageDialog(
+            heading="Restore Backup?",
+            body="Your current decks, media, history and settings will be replaced by the ones in this backup. A backup of your current data is made first.",
+            transient_for=self)
+        d.add_response("cancel", "Cancel")
+        d.add_response("restore", "Restore")
+        d.set_response_appearance("restore", Adw.ResponseAppearance.DESTRUCTIVE)
+        def on_r(dlg, r):
+            if r == "restore": self.restore_from(path)
+        d.connect("response", on_r)
+        d.present()
+
+    def restore_from(self, path):
+        if not db.restore_backup(path):
+            self.toast_overlay.add_toast(Adw.Toast.new("Restore Failed"))
+            return
+        self.settings = db.load_settings()
+        self.apply_theme_settings()
+        self.apply_font_settings()
+        self.update_sound_icon()
+        self.show_dashboard_silently()
+        self.discard_deck_views()
+        self.refresh_sidebar()
+        self.toast_overlay.add_toast(Adw.Toast.new("Backup Restored"))
 
     def update_sound_icon(self):
         icon = "audio-volume-high-symbolic" if self.settings.get("sound_enabled", True) else "audio-volume-muted-symbolic"

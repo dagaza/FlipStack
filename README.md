@@ -36,7 +36,7 @@ Built with Python and GTK4/LibAdwaita, it offers a clean, native, and fully adap
 **🗂️ Powerful Card & Deck Management**
 * **Global Search:** Instantly find any card or tag across all your decks directly from the sidebar.
 * **Categories:** Keep your decks organized with custom tagging and categories.
-* **Backup & Export:** Export decks to CSV/JSON or create full ZIP backups of your entire library.
+* **Backup & Export:** Export decks to CSV/JSON or create (and restore) full ZIP backups of your entire library.
 * **CSV Support:** Import and export your data freely using standard CSV or JSON formats.
 * **Anki Import:** Moving from Anki? Import your existing `.apkg` files instantly.
 
@@ -113,6 +113,11 @@ or
    python3 main.py
 ```
 
+5. **Run the tests:**
+```bash
+   python3 -m unittest discover tests
+```
+
 ## 🛠️ Project Structure
 
 * `main.py`: The entry point and main window logic.
@@ -125,7 +130,8 @@ or
   * `assets/icons/`: Application logos and window icons.
   * `assets/sounds/`: UI sound effects (correct, incorrect, flip).
   * `assets/screenshots/`: Images used in the README and AppStream metadata.
-* `user_data/`: Contains all user-generated content (Ignored by Git).
+* `tests/`: Automated tests.
+* `user_data/`: Contains all user-generated content when running from source (Ignored by Git). Installed versions use `~/.local/share/flipstack` instead.
   * `user_data/decks/`: Flashcard data stored as JSON files.
   * `user_data/assets/`: Media files (images/audio) attached to user flashcards.
   * `user_data/backups/`: Automatic backups (*.zip) of the user database.
