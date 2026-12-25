@@ -14,9 +14,9 @@ gi.require_version('Pango', '1.0')
 from gi.repository import Gtk, Adw, Gdk, Gio, GLib, GObject, Pango
 
 class StudySession(Gtk.Box):
-    def __init__(self, filename, navigation_callback=None):
+    def __init__(self, deck_id, navigation_callback=None):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
-        self.filename = filename
+        self.deck_id = deck_id
         self.nav_callback = navigation_callback 
         self.session_id = str(uuid.uuid4())
         
@@ -31,6 +31,7 @@ class StudySession(Gtk.Box):
         self.input_locked = False       # <--- Prevents ghost clicks
         self.has_finished_deck = False  # <--- Prevents double audio
         self.is_editing = False
+        self.pending_rating = None      # (rating, timer) while the flash is showing
         # ------------------------
 
         self.setup_css()
@@ -81,7 +82,7 @@ class StudySession(Gtk.Box):
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
     def build_ui(self):
-        deck_name = self.filename.replace(".json", "").replace("_", " ").title()
+        deck_name = db.get_deck(self.deck_id)["name"]
         
         # FIX: Reduced margins for mobile
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
@@ -137,12 +138,29 @@ class StudySession(Gtk.Box):
         self.card_stack = Gtk.Stack(); self.card_stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT); self.card_stack.set_size_request(300, 445); center.append(self.card_stack)
    
     def load_cards(self):
-        all_cards = db.load_deck(self.filename)
+        all_cards = db.load_deck(self.deck_id)
         self.total_cards_in_deck = len(all_cards) # <--- NEW: Track total size
+        self.known_ids = {c["id"] for c in all_cards}
         if self.is_cram_mode: self.cards = all_cards; random.shuffle(self.cards)
         else:
             today = datetime.today().isoformat()
-            self.cards = sorted([c for c in all_cards if not c.get("next_review") or c.get("next_review") <= today], key=lambda c: c.get("next_review") or "0000-00-00")
+            due = [c for c in all_cards if not c.get("suspended") and (not c.get("next_review") or c.get("next_review") <= today)]
+            self.cards = sorted(due, key=lambda c: c.get("next_review") or "0000-00-00")
+
+    def sync_cards(self):
+        """
+        Picks up added, edited and deleted cards without losing our place.
+        (load_cards() would drop the cards rated so far, so current_index would
+        point further ahead and skip cards.)
+        """
+        saved = {c["id"]: c for c in db.load_deck(self.deck_id)}
+        done = [saved[c["id"]] for c in self.cards[:self.current_index] if c["id"] in saved]
+        left = [saved[c["id"]] for c in self.cards[self.current_index:] if c["id"] in saved]
+        new = [c for c in saved.values() if c["id"] not in self.known_ids]
+        self.cards = done + left + new
+        self.current_index = len(done)
+        self.total_cards_in_deck = len(saved)
+        self.known_ids |= set(saved)
     
     def setup_views(self):
         # 0. Void
@@ -188,7 +206,7 @@ class StudySession(Gtk.Box):
         self.lbl_front.set_wrap_mode(Pango.WrapMode.WORD_CHAR); scroll_f.set_child(self.lbl_front); self.box_front.append(scroll_f)
         
         self.box_hint = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5); self.btn_hint = Gtk.Button(label="💡 Hint", css_classes=["pill", "flat"]); self.btn_hint.connect("clicked", self.on_hint_clicked); self.lbl_hint = Gtk.Label(css_classes=["hint-text"], wrap=True, justify=Gtk.Justification.CENTER); self.box_hint.append(self.btn_hint); self.box_hint.append(self.lbl_hint); self.box_front.append(self.box_hint)
-        btn_flip = Gtk.Button(label="Show Answer (Space)"); btn_flip.add_css_class("pill"); btn_flip.add_css_class("suggested-action"); btn_flip.set_halign(Gtk.Align.CENTER); btn_flip.set_size_request(200, 50); btn_flip.connect("clicked", self.flip_card); self.box_front.append(btn_flip)
+        self.btn_flip = Gtk.Button(label="Show Answer (Space)"); self.btn_flip.add_css_class("pill"); self.btn_flip.add_css_class("suggested-action"); self.btn_flip.set_halign(Gtk.Align.CENTER); self.btn_flip.set_size_request(200, 50); self.btn_flip.connect("clicked", self.flip_card); self.box_front.append(self.btn_flip)
         self.lbl_tags = Gtk.Label(css_classes=["dim-label", "caption"], margin_top=5); self.box_front.append(self.lbl_tags)
         self.card_stack.add_named(self.box_front, "front")
 
@@ -290,6 +308,11 @@ class StudySession(Gtk.Box):
         if card.get("audio") and db.get_asset_path(card["audio"]): audio_visible = True
         self.btn_audio_front.set_visible(audio_visible); self.btn_audio_back.set_visible(audio_visible)
         self.card_stack.set_visible_child_name("front"); self.is_flipped = False
+        if self.get_mapped(): self.focus_card() # Don't steal focus if another screen is open
+
+    def focus_card(self):
+        """Makes the study shortcuts (Space, 1, 2, 3) work without clicking the card first."""
+        if self.card_stack.get_visible_child_name() == "front": self.btn_flip.grab_focus()
 
     def on_hint_clicked(self, btn): self.hint_used = True; self.btn_hint.set_visible(False); self.lbl_hint.set_visible(True)
     
@@ -365,11 +388,24 @@ class StudySession(Gtk.Box):
         self.flash_box.set_opacity(1.0) 
         
         def fade_out():
+            self.pending_rating = None # This timer is already ending
             self.flash_box.set_opacity(0)
             self._finalize_rating(rating)
             return False
 
-        GLib.timeout_add(150, fade_out)
+        self.pending_rating = (rating, GLib.timeout_add(150, fade_out))
+
+    def finish_pending_rating(self):
+        """
+        Saves a rating that is still waiting for its flash to end. Call this before
+        changing the cards or their order, or the rating would go to the wrong card.
+        """
+        if not self.pending_rating: return
+        rating, timer = self.pending_rating
+        self.pending_rating = None
+        GLib.source_remove(timer)
+        self.flash_box.set_opacity(0)
+        self._finalize_rating(rating)
 
     def _finalize_rating(self, rating):
         if rating == 3: self.play_sound("good")
@@ -381,8 +417,12 @@ class StudySession(Gtk.Box):
         elif rating == 1: self.session_stats["miss"] += 1
         
         if not self.is_cram_mode: 
-            db.update_card_progress(self.filename, self.cards[self.current_index]["id"], rating, self.session_id, self.hint_used)
+            is_leech = db.update_card_progress(self.cards[self.current_index]["id"], rating, self.session_id, self.hint_used)
+            if is_leech and self.get_root():
+                self.get_root().get_content().add_toast(Adw.Toast.new("Card suspended after 8 misses in a row. You can unsuspend it in Edit Deck."))
             
+            if self.nav_callback: self.nav_callback("progress", None)
+
         self.current_index += 1
         self.refresh_view()
 
@@ -436,15 +476,17 @@ class StudySession(Gtk.Box):
         self.load_cards()
         self.refresh_view()
     
-    def on_reverse_toggled(self, btn): self.is_reverse_mode = btn.get_active(); self.refresh_view()
+    def on_reverse_toggled(self, btn): self.finish_pending_rating(); self.is_reverse_mode = btn.get_active(); self.refresh_view()
     
     def on_cram_toggled(self, btn, force_on=False):
+        self.finish_pending_rating()
         self.has_finished_deck = False # <--- Reset flag
         if force_on: self.is_cram_mode = True
         else: self.is_cram_mode = btn.get_active()
         self.current_index = 0; self.load_cards(); self.refresh_view()
     
     def on_shuffle_clicked(self, btn):
+        self.finish_pending_rating()
         if not self.cards: return
         rem = self.cards[self.current_index:]; done = self.cards[:self.current_index]; random.shuffle(rem); self.cards = done + rem; self.refresh_view(); toast = Adw.Toast.new("Cards Shuffled"); self.get_root().get_content().add_toast(toast)
     
@@ -469,9 +511,10 @@ class StudySession(Gtk.Box):
             if keyval == Gdk.KEY_3: self.rate_card(1); return True
         return False
     
-    def on_add_clicked(self, *args): self.show_card_dialog(mode="add")
+    def on_add_clicked(self, *args): self.finish_pending_rating(); self.show_card_dialog(mode="add")
     
     def on_edit_clicked(self, *args):
+        self.finish_pending_rating()
         if not self.cards or self.current_index >= len(self.cards): return
         card = self.cards[self.current_index]; self.show_card_dialog(mode="edit", card=card)
 
@@ -574,9 +617,9 @@ class StudySession(Gtk.Box):
                 tags = [t.strip() for t in ent_tags.get_text().split(",") if t.strip()]
                 hint_val = th.get_text().strip()
                 if f and b:
-                    if mode == "add": db.add_card_to_deck(self.filename, f, b, self.temp_img, self.temp_aud, tags, hint_val)
-                    else: db.edit_card(self.filename, card["id"], f, b, self.temp_img, self.temp_aud, tags, card.get("suspended", False), hint_val)
-                    self.load_cards(); self.refresh_view()
+                    if mode == "add": db.add_card_to_deck(self.deck_id, f, b, self.temp_img, self.temp_aud, tags, hint_val)
+                    else: db.edit_card(card["id"], f, b, self.temp_img, self.temp_aud, tags, card.get("suspended", False), hint_val)
+                    self.sync_cards(); self.refresh_view()
             
             # --- UNLOCK LOGIC ---
             # We delay unlocking slightly to swallow any "Enter/Space" key release events 

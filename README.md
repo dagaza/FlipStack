@@ -36,7 +36,7 @@ Built with Python and GTK4/LibAdwaita, it offers a clean, native, and fully adap
 **🗂️ Powerful Card & Deck Management**
 * **Global Search:** Instantly find any card or tag across all your decks directly from the sidebar.
 * **Categories:** Keep your decks organized with custom tagging and categories.
-* **Backup & Export:** Export decks to CSV/JSON or create full ZIP backups of your entire library.
+* **Backup & Export:** Export decks to CSV/JSON or create (and restore) full ZIP backups of your entire library.
 * **CSV Support:** Import and export your data freely using standard CSV or JSON formats.
 * **Anki Import:** Moving from Anki? Import your existing `.apkg` files instantly.
 
@@ -51,10 +51,10 @@ Built with Python and GTK4/LibAdwaita, it offers a clean, native, and fully adap
 #### Option 1: AppImage (Universal)
 Runs on most Linux distributions (Ubuntu, Fedora, Mint, Arch, etc.).
 
-1. **Download** the `FlipStack-1.0.0-x86_64.AppImage` from the **[Releases](../../releases)** page.
+1. **Download** the latest AppImage from the **[Releases](../../releases)** page.
 2. **Make it executable:**
    * *Right-click file → Properties → Permissions → Check "Allow executing file as program"*
-   * *Or run via terminal:* `chmod +x FlipStack-1.0.0-x86_64.AppImage`
+   * *Or run via terminal:* `chmod +x FlipStack-*.AppImage`
 3. **Double-click to launch!**
 
 > **💡 Pro Tip:** If you want FlipStack to appear in your system menu/launcher with the correct icon, we recommend installing **[AppImageLauncher](https://github.com/TheAssassin/AppImageLauncher)**. It will automatically detect and integrate the AppImage for you.
@@ -62,10 +62,10 @@ Runs on most Linux distributions (Ubuntu, Fedora, Mint, Arch, etc.).
 #### Option 2: Flatpak Bundle (Advanced)
 *Note: We are currently submitting FlipStack to Flathub! In the meantime, you can install the standalone bundle.*
 
-1. **Download** the `FlipStack.flatpak` file from the **[Releases](../../releases)** page.
+1. **Download** the latest `.flatpak` file from the **[Releases](../../releases)** page.
 2. **Install via terminal:**
 ```bash
-   flatpak install --user FlipStack.flatpak
+   flatpak install --user FlipStack-*.flatpak
 ```
 
 ## 📦 Dependencies
@@ -101,7 +101,7 @@ sudo dnf install python3-gobject gtk4 libadwaita speech-dispatcher
 
 3. **Install Python requirements:**
 ```bash
-   pip install -r requirements.txt
+   pip install -r Requirements
 ```
 or 
 ```bash
@@ -113,10 +113,16 @@ or
    python3 main.py
 ```
 
+5. **Run the tests:**
+```bash
+   python3 -m unittest discover tests
+```
+
 ## 🛠️ Project Structure
 
 * `main.py`: The entry point and main window logic.
-* `data_engine.py`: Handles database operations (JSON), imports, and the SRS algorithm.
+* `data_engine.py`: Handles the SQLite database, imports, backups, and the SRS algorithm.
+* `old_library.py`: Reads the JSON files used by earlier versions, to convert old libraries and backups.
 * `study_session.py`: The logic for the flashcard review screen.
 * `dashboard_view.py`: The "Home" screen with the heatmap and stats.
 * `performance_view.py`: The "Performance" screen displaying stats for individual decks.
@@ -125,10 +131,13 @@ or
   * `assets/icons/`: Application logos and window icons.
   * `assets/sounds/`: UI sound effects (correct, incorrect, flip).
   * `assets/screenshots/`: Images used in the README and AppStream metadata.
-* `user_data/`: Contains all user-generated content (Ignored by Git).
-  * `user_data/decks/`: Flashcard data stored as JSON files.
+* `tests/`: Automated tests.
+* `user_data/`: Contains all user-generated content when running from source (Ignored by Git). Installed versions use `~/.local/share/flipstack` instead.
+  * `user_data/flipstack.db`: Decks, cards, categories, and review history (SQLite).
+  * `user_data/settings.json`: App settings.
   * `user_data/assets/`: Media files (images/audio) attached to user flashcards.
-  * `user_data/backups/`: Automatic backups (*.zip) of the user database.
+  * `user_data/backups/`: Backups (*.zip) made with **Backup Data**, and automatically before restoring or converting a library.
+  * `user_data/before-sqlite/`: The original JSON files, kept after converting an old library.
 
 ## 🤝 Contributing
 
@@ -142,4 +151,4 @@ Contributions are welcome! If you find a bug, want to add a feature, or improve 
 
 ## 📄 License
 
-Distributed under the MIT License. See LICENSE for more information.
+Distributed under the MIT License. See `License` for more information.

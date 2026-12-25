@@ -7,11 +7,10 @@ gi.require_version('Adw', '1')
 from gi.repository import Gtk, Adw, Gdk
 
 class PerformanceView(Gtk.Box):
-    def __init__(self, filename, session_stats=None, back_callback=None):
+    def __init__(self, deck_id, session_stats=None, back_callback=None):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0) # Remove spacing on root to flush header
-        self.filename = filename
         self.back_callback = back_callback
-        deck_name = filename.replace(".json", "").replace("_", " ").title()
+        deck_name = db.get_deck(deck_id)["name"]
 
         css_provider = Gtk.CssProvider()
         css_provider.load_from_string("""
@@ -22,7 +21,7 @@ class PerformanceView(Gtk.Box):
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         
         # Load Data
-        raw_history = db.get_deck_history(filename)
+        raw_history = db.get_deck_history(deck_id)
         sessions = self.group_into_sessions(raw_history)
         
         if session_stats and session_stats.get('total', 0) > 0:

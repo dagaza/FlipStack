@@ -35,11 +35,10 @@ class DashboardView(Gtk.Box):
         content.append(title)
 
         # --- Stats Section (Centered) ---
-        stats = db.load_stats()
         stats_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=20)
         stats_box.set_halign(Gtk.Align.CENTER)
         
-        self.lbl_streak_val = Gtk.Label(label=str(stats['streak']))
+        self.lbl_streak_val = Gtk.Label(label=str(db.get_current_streak()))
         self.lbl_streak_val.add_css_class("title-1")
         
         card_streak = self.create_stat_card("🔥 Streak", self.lbl_streak_val)
@@ -120,9 +119,8 @@ class DashboardView(Gtk.Box):
         self.render_heatmap()
 
     def refresh(self):
-        # 1. Reloads Stats
-        stats = db.load_stats()
-        self.lbl_streak_val.set_label(str(stats['streak']))
+        # 1. Reloads the streak
+        self.lbl_streak_val.set_label(str(db.get_current_streak()))
         # 2. Redraws heatmap
         self.render_heatmap()
 

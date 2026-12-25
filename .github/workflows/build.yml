@@ -1,19 +1,60 @@
-name: Build AppImage & Flatpak
+name: Test, then build AppImage & Flatpak
 
 on:
   push:
     branches: [ "main" ]
+  pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
+  test:
+    runs-on: ubuntu-24.04
+
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Install GTK
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y xvfb python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 desktop-file-utils appstream
+
+    - name: Run the tests
+      # Ubuntu's own Python, because it's the one that has GTK
+      run: xvfb-run -a /usr/bin/python3 -m unittest discover tests
+
+    - name: Check the app's metadata
+      run: |
+        desktop-file-validate io.github.dagaza.FlipStack.desktop
+        appstreamcli validate --no-net io.github.dagaza.FlipStack.metainfo.xml
+
+  build-flatpak:
+    needs: test
+    runs-on: ubuntu-24.04
+    container:
+      # Keep the same as runtime-version in io.github.dagaza.FlipStack.yml
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
+      options: --privileged
+
+    steps:
+    - uses: actions/checkout@v7
+
+    - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+      with:
+        manifest-path: io.github.dagaza.FlipStack.yml
+        bundle: FlipStack-x86_64.flatpak
+
   build-appimage:
+    needs: test
     runs-on: ubuntu-24.04  # <--- UPGRADE: Modern Ubuntu (GTK 4.14 / Adw 1.5)
     
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v7
 
     - name: Set up Python
-      uses: actions/setup-python@v4
+      uses: actions/setup-python@v7
       with:
         python-version: '3.12' # Ubuntu 24.04 uses Python 3.12 natively
 
@@ -26,8 +67,8 @@ jobs:
           gcc libcairo2-dev pkg-config python3-dev \
           python3-gi python3-gi-cairo \
           gir1.2-gtk-4.0 gir1.2-adw-1 libadwaita-1-dev \
-          libfuse2 \
-          libgdk-pixbuf-2.0-dev \
+          libfuse2 xvfb \
+          libgdk-pixbuf-2.0-dev librsvg2-common webp-pixbuf-loader shared-mime-info \
           gsettings-desktop-schemas
 
     - name: Setup Build Tools (LinuxDeploy)
@@ -62,8 +103,11 @@ jobs:
         chmod +x build_appimage.sh
         ./build_appimage.sh
 
+    - name: Check that the AppImage starts
+      run: bash .github/check_startup.sh ./FlipStack-*.AppImage
+
     - name: Upload AppImage
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: FlipStack-AppImage
         path: FlipStack*.AppImage

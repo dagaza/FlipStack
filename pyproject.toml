@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "flipstack"
-version = "1.0.0"
+version = "1.4.0"
 description = "Master any subject with Spaced Repetition"
 authors = [
   { name = "Dan Zadobrischi", email = "dan.zadobrischi@gmail.com" },
@@ -24,4 +24,4 @@ flipstack = "main:main"
 
 [tool.setuptools]
 # We list your python files here since they are in the root
-py-modules = ["main", "data_engine", "study_session", "dashboard_view", "performance_view", "deck_editor"]
+py-modules = ["main", "data_engine", "old_library", "study_session", "dashboard_view", "performance_view", "deck_editor"]

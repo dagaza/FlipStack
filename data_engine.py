@@ -1,6 +1,7 @@
 import json
 import os
 import csv
+import io
 import datetime
 import html
 import shutil
@@ -10,181 +11,386 @@ import sqlite3
 import re
 import tempfile
 import sys
+import filecmp
+from urllib.parse import unquote
+
+import old_library
 
 # --- PATH CONFIGURATION ---
 
-# 1. Detect if we are running as a Flatpak or standard Linux install
-if os.environ.get("FLATPAK_ID") or os.environ.get("XDG_DATA_HOME"):
-    # PRODUCTION MODE
-    # Uses standard Linux data paths (e.g. ~/.var/app/io.github.dagaza.FlipStack/data/flipstack)
-    base_data = os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share"))
-    BASE_DIR = os.path.join(base_data, "flipstack")
-else:
-    # DEV / GITHUB MODE
-    # Uses a local folder 'user_data' inside your project so you don't pollute your hard drive
-    PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
-    BASE_DIR = os.path.join(PROJECT_ROOT, "user_data")
+# 1. Decide where user data lives
+def _resolve_base_dir():
+    """
+    Installed copies (Flatpak, or a read-only location such as a mounted AppImage)
+    use the standard Linux data path, e.g. ~/.local/share/flipstack. A writable source
+    checkout uses a local 'user_data' folder, so development doesn't touch real data.
+    """
+    project_root = os.path.dirname(os.path.abspath(__file__))
+    installed = any(os.environ.get(v) for v in ("FLATPAK_ID", "XDG_DATA_HOME"))
+    if installed or not os.access(project_root, os.W_OK):
+        base_data = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+        return os.path.join(base_data, "flipstack")
+    return os.path.join(project_root, "user_data")
 
-# 2. Define Sub-folders based on that Base Directory
-DATA_DIR = os.path.join(BASE_DIR, "decks")       # <--- JSON files go here
-ASSETS_DIR = os.path.join(BASE_DIR, "assets")     # <--- User images/audio go here
+BASE_DIR = _resolve_base_dir()
+
+# 2. Files and sub-folders inside that Base Directory
+DB_FILE = os.path.join(BASE_DIR, "flipstack.db")          # <--- Decks, cards, history
+SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
+ASSETS_DIR = os.path.join(BASE_DIR, "assets")             # <--- User images/audio go here
 BACKUP_DIR = os.path.join(BASE_DIR, "backups")
 
 # 3. Create them if they don't exist
-for d in [BASE_DIR, DATA_DIR, ASSETS_DIR, BACKUP_DIR]:
+for d in [BASE_DIR, ASSETS_DIR, BACKUP_DIR]:
     os.makedirs(d, exist_ok=True)
 
-DATA_DIR = os.path.join(BASE_DIR, "decks")
-ASSETS_DIR = os.path.join(BASE_DIR, "assets")
-BACKUP_DIR = os.path.join(BASE_DIR, "backups")
-STATS_FILE = os.path.join(BASE_DIR, "stats.json")
-SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
-HISTORY_FILE = os.path.join(BASE_DIR, "history.json")
-CATEGORIES_FILE = os.path.join(BASE_DIR, "categories.json")
-DECK_META_FILE = os.path.join(BASE_DIR, "deck_meta.json")
-COLORS_FILE = os.path.join(BASE_DIR, "deck_colors.json")
+# --- SETTINGS FILE ACCESS ---
+#  * _write_json never leaves a half-written file behind, even if we crash mid-save.
+#  * _read_json never lets damaged data be silently overwritten by the next save.
 
-# Ensure directories exist
-for d in [BASE_DIR, DATA_DIR, ASSETS_DIR, BACKUP_DIR]:
-    if not os.path.exists(d):
-        os.makedirs(d)
+_notices = []  # Messages the user hasn't seen yet
+
+def take_notices():
+    """Returns messages for the user (e.g. about damaged files), once."""
+    new = list(_notices)
+    _notices.clear()
+    return new
+
+def _write_json(path, data, indent=None):
+    """Writes to a temporary file first, then swaps it into place in one step."""
+    path = os.path.realpath(path)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".saving-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=indent)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, os.stat(path).st_mode & 0o777 if os.path.exists(path) else 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp): os.remove(tmp)
+        raise
+
+def _read_json(path, default):
+    """Returns the file's content, or `default` if it's missing, unreadable or damaged."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, type(default)): return data
+    except FileNotFoundError:
+        return default
+    except OSError as e:
+        print(f"Could not read {path}: {e}")
+        return default
+    except ValueError:  # Invalid JSON or invalid UTF-8
+        pass
+    try:
+        copy = _keep_damaged_copy(path)
+        os.remove(path)
+        _notices.append(f"{os.path.basename(path)} is damaged and can't be read. It was kept as {os.path.basename(copy)}.")
+    except OSError as e:
+        print(f"Could not set aside {path}: {e}")
+    return default
+
+def _keep_damaged_copy(path):
+    copy, n = f"{path}.damaged", 1
+    while os.path.exists(copy) and not file_is_identical(path, copy):
+        n += 1
+        copy = f"{path}.damaged{n}"
+    if not os.path.exists(copy): shutil.copy2(path, copy)
+    return copy
 
 # --- Settings ---
 def load_settings():
     default = {"sound_enabled": True}
-    if not os.path.exists(SETTINGS_FILE): return default
-    try:
-        with open(SETTINGS_FILE, "r") as f:
-            return {**default, **json.load(f)}
-    except: return default
+    return {**default, **_read_json(SETTINGS_FILE, {})}
 
 def save_settings(settings):
-    with open(SETTINGS_FILE, "w") as f:
-        json.dump(settings, f)
+    _write_json(SETTINGS_FILE, settings)
+
+# --- DATABASE ---
+SCHEMA_VERSION = 1
+_SCHEMA = """
+CREATE TABLE categories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE
+);
+CREATE TABLE decks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,           -- Never reused, so an old ID can't point to a new deck
+    name TEXT NOT NULL,
+    category_id INTEGER REFERENCES categories ON DELETE SET NULL, -- NULL = Uncategorized
+    created_at TEXT                                 -- NULL = before the database existed
+);
+CREATE TABLE cards (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    deck_id INTEGER NOT NULL REFERENCES decks ON DELETE CASCADE,
+    front TEXT NOT NULL, back TEXT NOT NULL, hint TEXT NOT NULL,
+    image TEXT, audio TEXT,                         -- File names inside the assets folder
+    bucket INTEGER NOT NULL, next_review TEXT,
+    miss_streak INTEGER NOT NULL, suspended INTEGER NOT NULL
+);
+CREATE INDEX cards_by_deck ON cards (deck_id);
+CREATE TABLE card_tags (
+    card_id INTEGER NOT NULL REFERENCES cards ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    tag TEXT NOT NULL,
+    PRIMARY KEY (card_id, position)
+) WITHOUT ROWID;
+CREATE TABLE reviews (                              -- Kept when their card or deck is deleted
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    card_id INTEGER REFERENCES cards ON DELETE SET NULL, -- NULL = also: before the database existed
+    deck_id INTEGER REFERENCES decks ON DELETE SET NULL,
+    timestamp TEXT,
+    rating INTEGER NOT NULL,                        -- 3 = Good, 2 = Hard, 1 = Miss
+    session_id TEXT,
+    hint_used INTEGER NOT NULL
+);
+CREATE INDEX reviews_by_deck ON reviews (deck_id);
+CREATE INDEX reviews_by_card ON reviews (card_id);
+CREATE TABLE app_state (key TEXT PRIMARY KEY, value) WITHOUT ROWID;
+"""
+_CARD_FIELDS = ["front", "back", "hint", "image", "audio", "bucket", "next_review", "miss_streak", "suspended"]
+_ADD_CARD = f"INSERT INTO cards (deck_id, {', '.join(_CARD_FIELDS)}) VALUES (?{', ?' * len(_CARD_FIELDS)})"
+
+DatabaseError = sqlite3.Error
+
+class LibraryError(Exception):
+    """The library can't be opened. The message is written for the user."""
+    def __init__(self, message, is_damaged=False):
+        super().__init__(message)
+        self.is_damaged = is_damaged # Restoring a backup would help
+
+_conn = None  # Use as `with _conn:` when changing something, so it's saved completely or not at all
+
+def _connect(path):
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+def _open_checked(path):
+    """Opens an existing database, or raises LibraryError."""
+    conn = None
+    try:
+        conn = _connect(path)
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version > SCHEMA_VERSION:
+            raise LibraryError("Your library was saved by a newer version of FlipStack. Please update the app.")
+        if version < 1 or conn.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok":
+            raise LibraryError("Your library file is damaged.", is_damaged=True)
+        return conn
+    except sqlite3.OperationalError as e: # In use, no permission, disk full...
+        if conn: conn.close()
+        raise LibraryError(f"Your library couldn't be opened ({e}).")
+    except sqlite3.DatabaseError:
+        if conn: conn.close()
+        raise LibraryError("Your library file is damaged.", is_damaged=True)
+    except LibraryError:
+        if conn: conn.close()
+        raise
+
+def open_library():
+    """
+    Must be called before any other function that uses decks, cards or history.
+    Creates the database on first use, converting the old JSON files if there are any.
+    """
+    global _conn
+    if _conn: return
+    try:
+        if not os.path.exists(DB_FILE):
+            if old_library.exists(BASE_DIR): _convert_old_library()
+            else: _build_database(DB_FILE)
+        conn = _open_checked(DB_FILE)
+    except LibraryError:
+        raise
+    except Exception as e:
+        raise LibraryError(f"Your library couldn't be created ({e}).")
+    _conn = conn
+    _move_converted_files()
+
+def close_library():
+    global _conn
+    if _conn: _conn.close()
+    _conn = None
+
+def _build_database(path, content=None, state=()):
+    """Creates a database in one step: `path` only appears once it's complete and checked."""
+    tmp = path + ".new"
+    _remove_database(tmp)
+    try:
+        conn = _connect(tmp)
+        try:
+            conn.executescript("BEGIN;" + _SCHEMA) # Saved together with the content below
+            with conn:
+                if content: _insert_library(conn, content)
+                conn.executemany("INSERT INTO app_state VALUES (?, ?)", state)
+                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        finally:
+            conn.close()
+        if content:
+            conn = _open_checked(tmp)
+            try: saved = dump_library(conn)
+            finally: conn.close()
+            for part in saved:
+                if saved[part] != content[part]: raise ValueError(f"the converted {part} don't match")
+        os.replace(tmp, path)
+    finally:
+        _remove_database(tmp)
+
+def _remove_database(path):
+    for p in (path, path + "-journal"):
+        if os.path.exists(p): os.remove(p)
+
+def _insert_library(conn, content):
+    conn.executemany("INSERT INTO categories (name) VALUES (?)", [(c,) for c in content["categories"]])
+    deck_ids = {None: None}
+    for deck in content["decks"]:
+        deck_ids[deck["name"]] = conn.execute(
+            "INSERT INTO decks (name, category_id) VALUES (?, (SELECT id FROM categories WHERE name = ?))",
+            (deck["name"], deck["category"])).lastrowid
+        _insert_cards(conn, deck_ids[deck["name"]], deck["cards"])
+    conn.executemany(
+        "INSERT INTO reviews (deck_id, timestamp, rating, session_id, hint_used) VALUES (?, ?, ?, ?, ?)",
+        [(deck_ids[r["deck"]], r["timestamp"], r["rating"], r["session_id"], r["hint_used"]) for r in content["reviews"]])
+    conn.executemany("INSERT INTO app_state VALUES (?, ?)",
+                     [(k, content[k]) for k in ("streak", "last_study_date")])
+
+def _insert_cards(conn, deck_id, cards):
+    for card in cards:
+        card_id = conn.execute(_ADD_CARD, [deck_id] + [card[f] for f in _CARD_FIELDS]).lastrowid
+        _save_tags(conn, card_id, card["tags"])
+
+def _save_tags(conn, card_id, tags):
+    conn.execute("DELETE FROM card_tags WHERE card_id = ?", (card_id,))
+    conn.executemany("INSERT INTO card_tags VALUES (?, ?, ?)", [(card_id, i, t) for i, t in enumerate(tags)])
+
+def _read_cards(conn, deck_id):
+    tags = {}
+    for row in conn.execute("SELECT card_id, tag FROM card_tags JOIN cards ON cards.id = card_id "
+                            "WHERE deck_id = ? ORDER BY card_id, position", (deck_id,)):
+        tags.setdefault(row["card_id"], []).append(row["tag"])
+    cards = [dict(row) for row in conn.execute(
+        f"SELECT id, {', '.join(_CARD_FIELDS)} FROM cards WHERE deck_id = ? ORDER BY id", (deck_id,))]
+    for card in cards:
+        card["tags"] = tags.get(card["id"], [])
+        card["suspended"] = bool(card["suspended"])
+    return cards
+
+def dump_library(conn):
+    """Everything except IDs, in the form old_library.read() returns. Used to check a conversion."""
+    decks = [dict(row) for row in conn.execute(
+        "SELECT decks.id, decks.name, categories.name AS category "
+        "FROM decks LEFT JOIN categories ON categories.id = category_id ORDER BY decks.id")]
+    for deck in decks:
+        deck["cards"] = _read_cards(conn, deck.pop("id"))
+        for card in deck["cards"]: del card["id"]
+    state = dict(conn.execute("SELECT key, value FROM app_state").fetchall())
+    return {
+        "categories": [row["name"] for row in conn.execute("SELECT name FROM categories ORDER BY id")],
+        "decks": decks,
+        "reviews": [{**dict(row), "hint_used": bool(row["hint_used"])} for row in conn.execute(
+            "SELECT decks.name AS deck, timestamp, rating, session_id, hint_used "
+            "FROM reviews LEFT JOIN decks ON decks.id = deck_id ORDER BY reviews.id")],
+        "streak": state.get("streak", 0), "last_study_date": state.get("last_study_date")}
+
+# --- Converting the old JSON files ---
+def _convert_old_library():
+    """Builds the database from the JSON files. They are only moved aside once it's in place."""
+    try:
+        if not _backup_old_library(): raise OSError("the backup couldn't be saved")
+        content = old_library.read(BASE_DIR)
+        folder, n = "before-sqlite", 1
+        while os.path.exists(os.path.join(BASE_DIR, folder)):
+            n += 1
+            folder = f"before-sqlite-{n}"
+        _build_database(DB_FILE, content, state=[("move_old_files_to", folder)])
+    except Exception as e:
+        raise LibraryError("FlipStack now keeps your decks in a database, but converting them failed. "
+                           f"Your existing files were not changed. ({e})")
+    if content["problems"]:
+        _notices.extend(f"{p} The original is in the “{folder}” folder." for p in content["problems"])
+
+def _move_converted_files():
+    """
+    Moves the JSON files out of the way after a conversion. If that was interrupted,
+    it's finished the next time the app starts.
+    """
+    row = _conn.execute("SELECT value FROM app_state WHERE key = 'move_old_files_to'").fetchone()
+    if not row: return
+    try:
+        old_library.move_aside(BASE_DIR, row["value"])
+        with _conn: _conn.execute("DELETE FROM app_state WHERE key = 'move_old_files_to'")
+    except (OSError, sqlite3.Error) as e:
+        print(f"Could not move the old files yet: {e}")
 
 # --- Categories ---
 def get_categories():
-    if not os.path.exists(CATEGORIES_FILE):
-        return ["Uncategorized"]
-    try:
-        with open(CATEGORIES_FILE, "r") as f:
-            cats = json.load(f)
-            if "Uncategorized" not in cats:
-                cats.insert(0, "Uncategorized")
-            return cats
-    except:
-        return ["Uncategorized"]
+    return ["Uncategorized"] + [row["name"] for row in _conn.execute("SELECT name FROM categories ORDER BY id")]
 
 def add_category(name):
-    cats = get_categories()
-    if name not in cats:
-        cats.append(name)
-        with open(CATEGORIES_FILE, "w") as f:
-            json.dump(cats, f)
+    if name not in get_categories():
+        with _conn: _conn.execute("INSERT INTO categories (name) VALUES (?)", (name,))
 
 def delete_category(name):
-    if name == "Uncategorized": return
-    cats = get_categories()
-    if name in cats:
-        cats.remove(name)
-        with open(CATEGORIES_FILE, "w") as f:
-            json.dump(cats, f)
+    """Its decks become Uncategorized."""
+    with _conn: _conn.execute("DELETE FROM categories WHERE name = ?", (name,))
 
-def get_deck_category(filename):
-    meta = {}
-    if os.path.exists(DECK_META_FILE):
-        try:
-            with open(DECK_META_FILE, "r") as f:
-                meta = json.load(f)
-        except:
-            pass
-    return meta.get(filename, "Uncategorized")
+def rename_category(old_name, new_name):
+    """Returns False if the new name is already taken."""
+    if new_name == old_name: return True
+    if new_name in get_categories(): return False
+    with _conn: _conn.execute("UPDATE categories SET name = ? WHERE name = ?", (new_name, old_name))
+    return True
 
-def set_deck_category(filename, category):
-    meta = {}
-    if os.path.exists(DECK_META_FILE):
-        try:
-            with open(DECK_META_FILE, "r") as f:
-                meta = json.load(f)
-        except:
-            pass
-    meta[filename] = category
-    with open(DECK_META_FILE, "w") as f:
-        json.dump(meta, f)
+def set_deck_category(deck_id, category):
+    with _conn:
+        _conn.execute("UPDATE decks SET category_id = (SELECT id FROM categories WHERE name = ?) WHERE id = ?",
+                      (category, deck_id))
 
-# --- Global Search & Tags ---
+# --- Global Search ---
 def search_global(query):
     """
     Returns a dictionary with structured search results:
     {
-        'decks': [filename, ...],
-        'cards': [{'front':..., 'back':..., 'deck':...}, ...],
+        'decks': [{'id':..., 'name':...}, ...],
+        'cards': [{'id':..., 'front':..., 'back':..., 'deck_id':..., 'deck_name':...}, ...],
         'tags': [tag_name, ...]
     }
     """
-    results = {'decks': [], 'cards': [], 'tags': []}
-    if not query: return results
-    
     query = query.lower().strip()
-    files = get_all_decks()
-    
-    # Track unique tags to avoid duplicates
-    found_tags = set()
+    if not query: return {'decks': [], 'cards': [], 'tags': []}
 
-    for fname in files:
-        # 1. Search Deck Names
-        display_name = fname.replace(".json", "").replace("_", " ")
-        if query in display_name.lower():
-            results['decks'].append(fname)
+    # Compared in Python because SQLite only ignores case for A-Z, not for letters like Ñ
+    def matching(sql, *fields):
+        return [dict(row) for row in _conn.execute(sql) if any(query in row[f].lower() for f in fields)]
 
-        # 2. Search Cards & Tags
-        cards = load_deck(fname)
-        for card in cards:
-            # Check Content
-            f_text = card.get("front", "").lower()
-            b_text = card.get("back", "").lower()
-            
-            if query in f_text or query in b_text:
-                results['cards'].append({
-                    "deck_name": display_name,
-                    "filename": fname,
-                    "front": card["front"],
-                    "back": card["back"],
-                    "id": card["id"]
-                })
-            
-            # Check Tags
-            for tag in card.get("tags", []):
-                if query in tag.lower():
-                    found_tags.add(tag)
-
-    results['tags'] = sorted(list(found_tags))
-    return results
+    return {
+        'decks': matching("SELECT id, name FROM decks ORDER BY id", "name"),
+        'cards': matching("SELECT cards.id, front, back, deck_id, decks.name AS deck_name "
+                          "FROM cards JOIN decks ON decks.id = deck_id ORDER BY deck_id, cards.id", "front", "back"),
+        'tags': sorted(row["tag"] for row in matching("SELECT DISTINCT tag FROM card_tags", "tag")),
+    }
 
 def get_cards_by_tag(tag):
-    tag = tag.lower().strip()
-    files = get_all_decks()
-    virtual_deck = []
-    for fname in files:
-        cards = load_deck(fname)
-        for card in cards:
-            if tag in [t.lower() for t in card.get("tags", [])]:
-                virtual_deck.append(card)
-    return virtual_deck
+    """Returns cards from all decks in the same form as search_global()['cards']. Ignores case."""
+    same = [row["tag"] for row in _conn.execute("SELECT DISTINCT tag FROM card_tags") if row["tag"].lower() == tag.lower()]
+    return [dict(row) for row in _conn.execute(
+        "SELECT cards.id, front, back, deck_id, decks.name AS deck_name FROM cards JOIN decks ON decks.id = deck_id "
+        f"WHERE cards.id IN (SELECT card_id FROM card_tags WHERE tag IN ({', '.join('?' * len(same))})) "
+        "ORDER BY deck_id, cards.id", same)]
 
 # --- Asset Handling ---
-def save_asset(source_path):
+def save_asset(source_path, name=None):
     """
-    Copies a user-selected file to the internal ASSETS_DIR.
-    1. Preserves the original filename if possible.
-    2. If a file with that name exists, appends a counter (image.png -> image_1.png).
-    3. Returns the FINAL filename used.
+    Copies a file into ASSETS_DIR and returns the FINAL filename used.
+    1. Keeps the original filename (or `name`, if given) when possible.
+    2. If a different file already has that name, appends a counter (image_1.png).
     """
     if not source_path or not os.path.exists(source_path):
         return None
 
-    # 1. Get the original filename (e.g., "my_photo.jpg")
-    original_filename = os.path.basename(source_path)
+    # 1. Get the filename (e.g., "my_photo.jpg")
+    original_filename = os.path.basename(name or source_path)
     name_part, extension = os.path.splitext(original_filename)
 
     # 2. Basic cleanup (remove characters that break Linux filesystems)
@@ -195,395 +401,425 @@ def save_asset(source_path):
     final_filename = f"{safe_name}{extension}"
     destination_path = os.path.join(ASSETS_DIR, final_filename)
 
-    # 3. Collision Detection (The "Smart" part)
-    counter = 1
-    while os.path.exists(destination_path):
-        # Check if it's actually the exact same file (optimization)
-        # If the file in the folder is identical to the new one, we can just reuse it!
-        # (This prevents duplicating "icon.png" 50 times if the user re-imports it)
-        try:
+    try:
+        # 3. Collision Detection: reuse an identical file, otherwise pick a new name
+        counter = 1
+        while os.path.exists(destination_path):
             if file_is_identical(source_path, destination_path):
                 return final_filename
-        except:
-            pass # If comparison fails, just rename to be safe
+            final_filename = f"{safe_name}_{counter}{extension}"
+            destination_path = os.path.join(ASSETS_DIR, final_filename)
+            counter += 1
 
-        # If different, try new name: "my_photo_1.jpg"
-        final_filename = f"{safe_name}_{counter}{extension}"
-        destination_path = os.path.join(ASSETS_DIR, final_filename)
-        counter += 1
-
-    # 4. Perform the Copy
-    try:
+        # 4. Perform the Copy
         shutil.copy2(source_path, destination_path)
         return final_filename
-    except Exception as e:
+    except OSError as e:
         print(f"Error copying asset: {e}")
         return None
 
 def file_is_identical(file1, file2):
-    """Helper to check if two files are effectively the same content."""
-    # Simple check: same size?
-    if os.path.getsize(file1) != os.path.getsize(file2):
-        return False
-    # (Optional) You could do a hash check here for 100% certainty, 
-    # but size is usually a "good enough" proxy for UI speed.
-    return True
+    """True only if both files have exactly the same content."""
+    return filecmp.cmp(file1, file2, shallow=False)
 
 def get_asset_path(filename):
     if not filename: return None
     return os.path.join(ASSETS_DIR, filename)
 
 # --- Deck Logic ---
-def get_all_decks():
-    if not os.path.exists(DATA_DIR): return []
-    return [f for f in os.listdir(DATA_DIR) if f.endswith(".json")]
+def get_decks():
+    """Returns [{'id', 'name', 'category', 'mastery'}, ...]. Mastery is the share of learned cards, 0 to 1."""
+    return [dict(row) for row in _conn.execute("""
+        SELECT decks.id, decks.name, COALESCE(categories.name, 'Uncategorized') AS category,
+               COALESCE((SELECT AVG(bucket > 0 AND NOT suspended) FROM cards WHERE deck_id = decks.id), 0.0) AS mastery
+        FROM decks LEFT JOIN categories ON categories.id = category_id ORDER BY decks.id""")]
 
-def load_deck(filename):
-    path = os.path.join(DATA_DIR, filename)
-    try:
-        with open(path, "r") as f:
-            return json.load(f)
-    except:
-        return []
+def get_deck(deck_id):
+    """Returns the deck as in get_decks(), or None if it doesn't exist."""
+    return next((d for d in get_decks() if d["id"] == deck_id), None)
 
-def save_deck(filename, cards):
-    with open(os.path.join(DATA_DIR, filename), "w") as f:
-        json.dump(cards, f, indent=2)
+def load_deck(deck_id):
+    """Returns the deck's cards. Changing them doesn't save anything: use edit_card()."""
+    return _read_cards(_conn, deck_id)
+
+def _deck_names(except_id=None):
+    return {row["name"].casefold() for row in _conn.execute("SELECT name FROM decks WHERE id IS NOT ?", (except_id,))}
 
 def create_empty_deck(name, category="Uncategorized"):
-    safe = "".join([c for c in name if c.isalnum() or c in (' ', '_')]).strip()
-    fname = f"{safe.lower().replace(' ', '_')}.json"
-    save_deck(fname, [])
-    set_deck_category(fname, category)
-    return fname
+    """Creates a deck and returns its ID. If the name is taken, a number is added ('Spanish 2')."""
+    with _conn: return _create_deck(name, category)
 
-def delete_deck(filename):
-    path = os.path.join(DATA_DIR, filename)
-    if os.path.exists(path):
-        os.remove(path)
-    if os.path.exists(HISTORY_FILE):
-        try:
-            with open(HISTORY_FILE, "r") as f:
-                history = json.load(f)
-            new_h = [e for e in history if e.get("deck") != filename]
-            with open(HISTORY_FILE, "w") as f:
-                json.dump(new_h, f, indent=2)
-        except:
-            pass
+def _create_deck(name, category="Uncategorized"):
+    name = old_library.unique_name(name.strip() or "Deck", _deck_names())
+    return _conn.execute(
+        "INSERT INTO decks (name, category_id, created_at) VALUES (?, (SELECT id FROM categories WHERE name = ?), ?)",
+        (name, category, datetime.datetime.now().isoformat())).lastrowid
 
-def get_deck_mastery(filename):
-    cards = load_deck(filename)
-    if not cards: return 0.0
-    learned = len([c for c in cards if c.get("bucket", 0) > 0 and not c.get("suspended", False)])
-    return learned / len(cards)
+def rename_deck(deck_id, new_name):
+    """Returns False if the name is empty or belongs to another deck."""
+    new_name = new_name.strip()
+    if not new_name or new_name.casefold() in _deck_names(except_id=deck_id): return False
+    with _conn: _conn.execute("UPDATE decks SET name = ? WHERE id = ?", (new_name, deck_id))
+    return True
+
+def delete_deck(deck_id):
+    """Deletes the deck and its cards. Its past reviews still count in the activity heatmap."""
+    with _conn: _conn.execute("DELETE FROM decks WHERE id = ?", (deck_id,))
 
 # --- Card Logic ---
-def add_card_to_deck(filename, front, back, image_path=None, audio_path=None, tags=None, hint=None):
-    cards = load_deck(filename)
-    img_file = save_asset(image_path) if image_path else None
-    aud_file = save_asset(audio_path) if audio_path else None
-    
-    cards.append({
-        "id": str(datetime.datetime.now().timestamp()),
-        "front": front, "back": back,
-        "image": img_file,
-        "audio": aud_file,
-        "tags": tags or [],
-        "hint": hint or "",
-        "bucket": 0, "next_review": None,
-        "miss_streak": 0,
-        "suspended": False
-    })
-    save_deck(filename, cards)
+def _new_card(front, back, image=None, audio=None, tags=None, hint=None):
+    return {"front": front, "back": back, "hint": hint or "", "image": image, "audio": audio, "tags": tags or [],
+            "bucket": 0, "next_review": None, "miss_streak": 0, "suspended": False}
 
-def edit_card(filename, card_id, f_txt, b_txt, img_path=None, aud_path=None, tags=None, suspended=False, hint=None):
-    cards = load_deck(filename)
-    for c in cards:
-        if c["id"] == card_id:
-            c["front"] = f_txt
-            c["back"] = b_txt
-            if img_path: c["image"] = save_asset(img_path)
-                        
-            if img_path:
-                if os.sep in img_path: c["image"] = save_asset(img_path)
-                else: c["image"] = img_path # Keep existing filename
-            else:
-                c["image"] = None # Clear it
+def add_card_to_deck(deck_id, front, back, image_path=None, audio_path=None, tags=None, hint=None):
+    image = save_asset(image_path) if image_path else None
+    audio = save_asset(audio_path) if audio_path else None
+    with _conn: _insert_cards(_conn, deck_id, [_new_card(front, back, image, audio, tags, hint)])
 
-            if aud_path:
-                if os.sep in aud_path: c["audio"] = save_asset(aud_path)
-                else: c["audio"] = aud_path
-            else:
-                c["audio"] = None
+def edit_card(card_id, front, back, img_path=None, aud_path=None, tags=None, suspended=False, hint=None):
+    """img_path/aud_path: a new file to copy, the current asset name to keep it, or None to remove it."""
+    if not _conn.execute("SELECT 1 FROM cards WHERE id = ?", (card_id,)).fetchone(): return
+    image, audio = (save_asset(p) if p and os.sep in p else p or None for p in (img_path, aud_path))
+    with _conn:
+        _conn.execute(
+            "UPDATE cards SET front = ?, back = ?, hint = ?, image = ?, audio = ?, suspended = ?, "
+            "miss_streak = CASE WHEN ? THEN miss_streak ELSE 0 END WHERE id = ?",
+            (front, back, hint or "", image, audio, suspended, suspended, card_id))
+        if tags is not None: _save_tags(_conn, card_id, tags)
 
-            if tags is not None: c["tags"] = tags
-            c["hint"] = hint or ""
-            c["suspended"] = suspended
-            if not suspended: c["miss_streak"] = 0
-            break
-    save_deck(filename, cards)
-
-def delete_card(filename, cid):
-    cards = load_deck(filename)
-    new_c = [c for c in cards if c["id"] != cid]
-    save_deck(filename, new_c)
+def delete_card(card_id):
+    with _conn: _conn.execute("DELETE FROM cards WHERE id = ?", (card_id,))
 
 # --- Progress ---
-# UPDATED: Added hint_used logic
-def log_review(deck, rating, sid=None, hint_used=False):
-    entry = { 
-        "timestamp": datetime.datetime.now().isoformat(), 
-        "deck": deck, 
-        "rating": rating, 
-        "session_id": sid,
-        "hint_used": hint_used 
-    }
-    hist = []
-    if os.path.exists(HISTORY_FILE):
-        try:
-            with open(HISTORY_FILE, "r") as f:
-                hist = json.load(f)
-        except:
-            pass
-    hist.append(entry)
-    if len(hist) > 10000:
-        hist = hist[-10000:]
-    with open(HISTORY_FILE, "w") as f:
-        json.dump(hist, f, indent=2)
-        f.flush()
-        os.fsync(f.fileno())
-
-def get_deck_history(filename):
-    if not os.path.exists(HISTORY_FILE): return []
-    try:
-        with open(HISTORY_FILE, "r") as f:
-            data = json.load(f)
-            return [d for d in data if d["deck"] == filename]
-    except:
-        return []
+def get_deck_history(deck_id):
+    return [{**dict(row), "hint_used": bool(row["hint_used"])} for row in _conn.execute(
+        "SELECT card_id, timestamp, rating, session_id, hint_used FROM reviews "
+        "WHERE deck_id = ? AND timestamp IS NOT NULL ORDER BY id", (deck_id,))]
 
 def get_heatmap_data():
-    if not os.path.exists(HISTORY_FILE): return {}
-    try:
-        with open(HISTORY_FILE, "r") as f:
-            history = json.load(f)
-        data = {}
-        for h in history:
-            ts = h.get("timestamp", h.get("date"))
-            if not ts: continue
-            day = ts.split("T")[0]
-            data[day] = data.get(day, 0) + 1
-        return data
-    except:
-        return {}
+    """Returns {'2026-01-31': number of reviews, ...}, including those of deleted decks."""
+    return dict(_conn.execute("SELECT substr(timestamp, 1, 10), COUNT(*) FROM reviews "
+                              "WHERE timestamp IS NOT NULL GROUP BY 1").fetchall())
 
-# UPDATED: Added hint_used param
-def update_card_progress(filename, card_id, rating, session_id=None, hint_used=False):
-    log_review(filename, rating, session_id, hint_used)
-    cards = load_deck(filename)
-    leech_alert = False
-    
-    for c in cards:
-        if c["id"] == card_id:
-            if rating == 1:
-                c["miss_streak"] = c.get("miss_streak", 0) + 1
-                if c["miss_streak"] >= 8:
-                    c["suspended"] = True
-                    leech_alert = True
-            else:
-                c["miss_streak"] = 0
+def update_card_progress(card_id, rating, session_id=None, hint_used=False):
+    """Records a review and schedules the card. Returns True if this suspended the card as a leech."""
+    card = _conn.execute("SELECT deck_id, bucket, miss_streak, suspended FROM cards WHERE id = ?", (card_id,)).fetchone()
+    if not card: return False # Deleted while its session was still open
 
-            if rating == 3: c["bucket"] = c.get("bucket", 0) + 1
-            elif rating == 1: c["bucket"] = 0
-            if rating == 2 and c.get("bucket", 0) == 0: c["bucket"] = 1
-            
-            days = 0 if c.get("bucket", 0) == 0 else 2 ** c["bucket"]
-            c["next_review"] = (datetime.date.today() + datetime.timedelta(days=days)).isoformat()
-            break
-            
-    save_deck(filename, cards)
-    update_streak()
-    return leech_alert
+    bucket = {3: card["bucket"] + 1, 2: max(card["bucket"], 1), 1: 0}[rating]
+    miss_streak = card["miss_streak"] + 1 if rating == 1 else 0
+    is_leech = miss_streak >= 8
+    days = 0 if bucket == 0 else 2 ** bucket
+    next_review = (datetime.date.today() + datetime.timedelta(days=days)).isoformat()
+
+    with _conn:
+        _conn.execute("INSERT INTO reviews (card_id, deck_id, timestamp, rating, session_id, hint_used) VALUES (?, ?, ?, ?, ?, ?)",
+                      (card_id, card["deck_id"], datetime.datetime.now().isoformat(), rating, session_id, hint_used))
+        _conn.execute("UPDATE cards SET bucket = ?, miss_streak = ?, suspended = ?, next_review = ? WHERE id = ?",
+                      (bucket, miss_streak, is_leech or card["suspended"], next_review, card_id))
+        _update_streak()
+    return is_leech
+
+def load_stats():
+    return {"streak": 0, "last_study_date": None,
+            **dict(_conn.execute("SELECT key, value FROM app_state WHERE key IN ('streak', 'last_study_date')").fetchall())}
+
+def get_current_streak():
+    """The streak to show: 0 once a whole day was missed."""
+    stats = load_stats()
+    yesterday = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
+    return stats["streak"] if (stats["last_study_date"] or "") >= yesterday else 0
+
+def _update_streak():
+    stats = load_stats()
+    today = datetime.date.today()
+    if stats["last_study_date"] == today.isoformat(): return
+    yesterday = (today - datetime.timedelta(days=1)).isoformat()
+    streak = stats["streak"] + 1 if stats["last_study_date"] == yesterday else 1
+    _conn.executemany("INSERT OR REPLACE INTO app_state VALUES (?, ?)",
+                      [("streak", streak), ("last_study_date", today.isoformat())])
+
+# --- Backup & Restore ---
+BACKUP_MANIFEST = "flipstack-backup.json"
+BACKUP_VERSION = 2 # 1 = JSON files, 2 = database. Before that: only decks, without a manifest
 
 def create_backup():
+    """Saves decks, media, history, categories and settings. Returns the ZIP path, or None."""
+    copy = os.path.join(BACKUP_DIR, ".flipstack.db.tmp")
+    try:
+        _remove_database(copy)
+        target = sqlite3.connect(copy)
+        try: _conn.backup(target)
+        finally: target.close()
+        return _write_backup([(copy, "flipstack.db"), (SETTINGS_FILE, "settings.json")], [ASSETS_DIR], BACKUP_VERSION)
+    except (OSError, sqlite3.Error) as e:
+        print(f"Backup failed: {e}")
+        return None
+    finally:
+        _remove_database(copy)
+
+def _backup_old_library():
+    files = [os.path.join(BASE_DIR, f) for f in old_library.FILES] + [SETTINGS_FILE]
+    folders = [os.path.join(BASE_DIR, old_library.DECKS_FOLDER), ASSETS_DIR]
+    return _write_backup([(f, os.path.basename(f)) for f in files], folders, 1)
+
+def _write_backup(files, folders, version):
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    zip_name = os.path.join(BACKUP_DIR, f"flipstack_backup_{ts}")
+    zip_path, n = os.path.join(BACKUP_DIR, f"flipstack_backup_{ts}.zip"), 1
+    while os.path.exists(zip_path):
+        n += 1
+        zip_path = os.path.join(BACKUP_DIR, f"flipstack_backup_{ts}_{n}.zip")
+    tmp = zip_path + ".tmp"
     try:
-        shutil.make_archive(zip_name, 'zip', root_dir='.', base_dir=DATA_DIR)
-        return True
-    except:
-        return False
-
-# --- STATISTICS ENGINE ---
-def log_stats(deck_name, rating):
-    """
-    Logs a review event to stats.json.
-    Rating: 3=Good (Correct), 2=Hard (Correct), 1=Miss (Incorrect)
-    """
-    stats_path = os.path.join(DATA_DIR, 'stats.json')
-    today = datetime.now().strftime("%Y-%m-%d")
-    
-    data = {}
-    if os.path.exists(stats_path):
-        try:
-            with open(stats_path, 'r') as f:
-                data = json.load(f)
-        except: pass
-
-    # Initialize structure: data[deck_name][date]
-    if deck_name not in data: data[deck_name] = {}
-    if today not in data[deck_name]: 
-        data[deck_name][today] = {"correct": 0, "total": 0}
-
-    # Update counts
-    data[deck_name][today]["total"] += 1
-    # We count Good (3) and Hard (2) as "Correct" for accuracy tracking
-    if rating >= 2:
-        data[deck_name][today]["correct"] += 1
-        
-    try:
-        with open(stats_path, 'w') as f:
-            json.dump(data, f, indent=2)
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as z:
+            z.writestr(BACKUP_MANIFEST, json.dumps({"version": version}))
+            for path, name in files:
+                if os.path.exists(path): z.write(path, name)
+            for folder in folders:
+                for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+                    path = os.path.join(folder, name)
+                    if os.path.isfile(path): z.write(path, f"{os.path.basename(folder)}/{name}")
+        os.replace(tmp, zip_path)
+        return zip_path
     except Exception as e:
-        print(f"Failed to save stats: {e}")
+        print(f"Backup failed: {e}")
+        if os.path.exists(tmp): os.remove(tmp)
+        return None
 
-def get_stats_history(deck_name):
-    """Returns the last 7 days of stats for the graph."""
-    stats_path = os.path.join(DATA_DIR, 'stats.json')
-    if not os.path.exists(stats_path): return {}
+def _files_to_restore(z):
+    """
+    Returns ({ZIP entry: path relative to BASE_DIR}, backup version), ignoring
+    anything unexpected. Version 0 backups only contain decks, stored under
+    whatever folder the app was started from.
+    """
+    names = z.namelist()
+    if BACKUP_MANIFEST not in names:
+        old_decks = {n: re.search(r"(?:^|/)decks/([^/]+\.json)$", n) for n in names}
+        return {n: f"decks/{m.group(1)}" for n, m in old_decks.items() if m}, 0
+
+    version = json.loads(z.read(BACKUP_MANIFEST)).get("version", 1)
+    if version > BACKUP_VERSION: raise ValueError("this backup was made by a newer version of FlipStack")
+    top_level = {"settings.json", *(["flipstack.db"] if version == 2 else old_library.FILES)}
+    folders = {"assets"} if version == 2 else {"assets", old_library.DECKS_FOLDER}
+    wanted = {}
+    for n in names:
+        folder, _, name = n.rpartition("/")
+        if n in top_level or (folder in folders and name not in ("", ".", "..")):
+            wanted[n] = n
+    return wanted, version
+
+def restore_backup(zip_path):
+    """
+    Restores a backup ZIP. A full backup replaces the current data; an old
+    decks-only backup puts its decks back and leaves everything else alone.
+    The current data is always backed up first. Returns True on success, and
+    leaves the current data as it was on failure.
+    Also works while the library is closed because its file is damaged.
+    """
+    was_open = _conn is not None
+    staging = None
+    swapped = []  # (live path, where the previous version was moved to, or None)
     try:
-        with open(stats_path, 'r') as f:
-            full_data = json.load(f)
-            return full_data.get(deck_name, {})
-    except: return {}
+        staging = tempfile.mkdtemp(dir=BASE_DIR, prefix=".restoring-")
+        new_root, old_root = os.path.join(staging, "new"), os.path.join(staging, "old")
+        for path in (new_root, old_root, os.path.join(new_root, "decks"), os.path.join(new_root, "assets")):
+            os.mkdir(path)
 
-# --- Utils ---
-def load_stats():
-    if not os.path.exists(STATS_FILE): return {"streak": 0, "last_study_date": None}
-    try:
-        with open(STATS_FILE, "r") as f: return json.load(f)
-    except: return {"streak": 0, "last_study_date": None}
+        with zipfile.ZipFile(zip_path) as z:
+            wanted, version = _files_to_restore(z)
+            if not wanted or z.testzip() is not None: return False
+            for entry, rel in wanted.items():
+                with z.open(entry) as src, open(os.path.join(new_root, rel), "wb") as dst:
+                    shutil.copyfileobj(src, dst)
 
-def save_stats(stats):
-    with open(STATS_FILE, "w") as f: json.dump(stats, f)
+        new_db, problems = os.path.join(new_root, "flipstack.db"), []
+        if version < 2:
+            content = old_library.read(new_root)
+            problems = content["problems"]
+            _build_database(new_db, content)
+        _open_checked(new_db).close()
 
-def update_streak():
-    stats = load_stats()
-    today = datetime.date.today().isoformat()
-    if stats.get("last_study_date") == today: return stats["streak"]
-    if stats.get("last_study_date"):
-        delta = (datetime.date.today() - datetime.date.fromisoformat(stats["last_study_date"])).days
-        if delta == 1: stats["streak"] += 1
-        else: stats["streak"] = 1
-    else: stats["streak"] = 1
-    stats["last_study_date"] = today
-    save_stats(stats)
-    return stats["streak"]
+        if was_open:
+            if not create_backup(): return False
+        elif os.path.exists(DB_FILE):
+            _keep_damaged_copy(DB_FILE)
+
+        if version == 0 and was_open:
+            _replace_decks(content["decks"])
+        else:
+            # A leftover journal must go too: it would corrupt the restored database
+            targets = ["flipstack.db", "flipstack.db-journal"] + (["assets", "settings.json"] if version else [])
+            close_library()
+            for rel in targets:
+                live, new, old = (os.path.join(r, rel) for r in (BASE_DIR, new_root, old_root))
+                had_previous = os.path.exists(live)
+                if had_previous: os.rename(live, old)
+                swapped.append((live, old if had_previous else None))
+                if os.path.exists(new): os.rename(new, live)
+            open_library()
+        _notices.extend(problems)
+        return True
+    except Exception as e:
+        print(f"Restore failed: {e}")
+        close_library() if swapped else None
+        try:
+            for live, old in reversed(swapped):
+                if os.path.isdir(live): shutil.rmtree(live)
+                elif os.path.exists(live): os.remove(live)
+                if old: os.rename(old, live)
+        except OSError as undo_error:
+            print(f"Could not undo the restore: {undo_error}. Previous data kept in {staging}")
+            staging = None # Don't clean up: it holds the only live copy of the old files
+        if was_open: open_library()
+        return False
+    finally:
+        if staging: shutil.rmtree(staging, ignore_errors=True)
+
+def _replace_decks(decks):
+    """Puts decks back, replacing the cards of decks that have the same name."""
+    with _conn:
+        ids = {row["name"].casefold(): row["id"] for row in _conn.execute("SELECT id, name FROM decks")}
+        for deck in decks:
+            deck_id = ids.get(deck["name"].casefold()) or _create_deck(deck["name"])
+            _conn.execute("DELETE FROM cards WHERE deck_id = ?", (deck_id,))
+            _insert_cards(_conn, deck_id, deck["cards"])
 
 # --- MARKDOWN PARSER (FINAL ROBUST VERSION) ---
+_CODE = re.compile(r'```([\s\S]*?)```|`([^`\n]+)`')
+# As in standard Markdown, the markers must touch the text: "2 * 3 * 4" isn't italic
+_STYLES = {
+    "b": re.compile(r'\*\*(?=\S)(.+?)(?<=\S)\*\*(?!\*)'),
+    "i": re.compile(r'(?<!\*)\*(?=[^\s*]|\*\*\S)(.+?)(?<=[^\s*])\*(?!\*)'),
+    "s": re.compile(r'~~(?=\S)(.+?)(?<=\S)~~'),
+}
+
+def _style_text(text, tags=("b", "i", "s")):
+    """Styles are nested, never overlapping. Pango rejects "<b>a <i>b</b> c</i>"."""
+    result, position = [], 0
+    matches = {tag: _STYLES[tag].search(text) for tag in tags}
+    while True:
+        for tag, match in matches.items():
+            if match and match.start() < position: matches[tag] = _STYLES[tag].search(text, position)
+        found = [tag for tag in tags if matches[tag]]
+        if not found: break
+        tag = min(found, key=lambda t: matches[t].start())
+        match = matches[tag]
+        inside = _style_text(match.group(1), [t for t in tags if t != tag])
+        result += [text[position:match.start()], f"<{tag}>{inside}</{tag}>"]
+        position = match.end()
+    return "".join(result) + text[position:]
+
 def format_text(text):
+    """Converts a card's Markdown to Pango markup. The result is always valid, whatever the text is."""
     if not text: return ""
-    
+
     # 1. Escape HTML first (Critical for Pango)
-    text = html.escape(text)
+    text = html.escape(text.replace("\0", ""))
 
-    # 2. Helper function to process code blocks
-    def code_block_replacer(match):
-        content = match.group(1)
-        
-        if re.match(r'^\w+\s*\n', content):
-            parts = content.split('\n', 1)
-            if len(parts) > 1:
-                content = parts[1] # Keep everything after the first line
-        
-        return f'\n<span font_family="monospace" background="#303030" foreground="#eeeeee" size="small"> {content} </span>\n'
+    # 2. Take the code out, so that the styles below don't change it. "\0" marks its place.
+    code = []
+    def take_out(match):
+        block, inline = match.groups()
+        if inline:
+            code.append(f'<span font_family="monospace" background="#3d3d3d" foreground="#f2f2f2"> {inline} </span>')
+        else:
+            block = re.sub(r'^[\w+#.-]+[ \t]*\n', '', block) # The language, as in ```python
+            code.append(f'\n<span font_family="monospace" background="#303030" foreground="#eeeeee" size="small"> {block} </span>\n')
+        return "\0"
+    text = _CODE.sub(take_out, text)
 
-    # 3. Apply the Code Block Regex
-    text = re.sub(r'```([\s\S]*?)```', code_block_replacer, text)
+    # 3. Headers, bold, italic and strikethrough, which can't continue on the next line
+    lines = []
+    for line in text.split("\n"):
+        size = next((size for prefix, size in (("# ", "x-large"), ("## ", "large")) if line.startswith(prefix)), None)
+        if size: lines.append(f'<span size="{size}" weight="bold">{_style_text(line.split(" ", 1)[1])}</span>')
+        else: lines.append(_style_text(line))
 
-    # 4. Inline Code (`...`)
-    text = re.sub(
-        r'`([^`\n]+)`', 
-        r'<span font_family="monospace" background="#3d3d3d" foreground="#f2f2f2"> \1 </span>', 
-        text
-    )
-
-    # 5. Bold (**...**)
-    text = re.sub(r'\*\*(.*?)\*\*', r'<b>\1</b>', text)
-
-    # 6. Italic (*...*)
-    text = re.sub(r'\*(?!\*)(.*?)\*', r'<i>\1</i>', text)
-
-    # 7. Strikethrough (~~...~~)
-    text = re.sub(r'~~(.*?)~~', r'<s>\1</s>', text)
-
-    # 8. Headers (# ...)
-    text = re.sub(r'^# (.*?)$', r'<span size="x-large" weight="bold">\1</span>', text, flags=re.MULTILINE)
-    text = re.sub(r'^## (.*?)$', r'<span size="large" weight="bold">\1</span>', text, flags=re.MULTILINE)
-    
-    return text
+    # 4. Put the code back
+    pieces = iter(code)
+    return re.sub("\0", lambda match: next(pieces), "\n".join(lines))
 
 # --- IMPORTERS ---
-def import_csv(path, name):
-    cards = []
-    if not path or not os.path.exists(path): return False
-    encodings = ['utf-8-sig', 'utf-8', 'latin-1']
-    delimiters = [',', ';', '\t']
-    for enc in encodings:
+def _parse_csv(text):
+    """Returns the rows of a CSV file, working out which delimiter it uses."""
+    def parse(delimiter):
         try:
-            with open(path, "r", encoding=enc) as f:
-                lines = f.readlines()
-                if not lines: continue
-                first = lines[0]
-                best_delim = ','
-                for d in delimiters:
-                    if d in first:
-                        best_delim = d
-                        break
-                parsed_cards = []
-                for line in lines:
-                    line = line.strip()
-                    if not line: continue
-                    parts = line.split(best_delim)
-                    if len(parts) >= 2:
-                        front = parts[0].strip().strip('"')
-                        back = parts[1].strip().strip('"')
-                        if front and back:
-                            parsed_cards.append({
-                                "id": str(datetime.datetime.now().timestamp())+str(len(parsed_cards)), 
-                                "front": front, "back": back,
-                                "bucket": 0, "suspended": False,
-                                "hint": ""
-                            })
-                if parsed_cards:
-                    cards = parsed_cards
-                    break
-        except Exception:
-            continue
-    if cards:
-        fname = create_empty_deck(name)
-        save_deck(fname, cards)
-        return True
-    return False
+            return list(csv.reader(io.StringIO(text, newline=""), delimiter=delimiter, strict=True))
+        except csv.Error:
+            # Stray quotes, e.g. '"foo" bar, baz'. Treat them as plain text, or one
+            # unclosed quote would swallow the rest of the file.
+            rows = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter, quoting=csv.QUOTE_NONE)
+            return [[field.strip().strip('"') for field in row] for row in rows]
+
+    def score(delimiter, rows):
+        widths = [len(r) for r in rows if r]
+        return (sum(w >= 2 for w in widths),                   # Splits the most rows,
+                -len(set(widths)),                             # into the same number of columns,
+                -text.count(delimiter + " ") / max(text.count(delimiter), 1)) # and isn't just punctuation
+
+    candidates = [(d, parse(d)) for d in (",", ";", "\t")]
+    return max(candidates, key=lambda c: score(*c))[1]
+
+def import_csv(path, name):
+    """Creates a deck from the first two columns. Returns False if there are no cards in the file."""
+    try:
+        with open(path, "rb") as f: raw = f.read()
+        try: text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError: text = raw.decode("latin-1")
+        rows = _parse_csv(text)
+    except (OSError, csv.Error) as e:
+        print(f"CSV Import Error: {e}")
+        return False
+
+    fields = [(row[0].strip(), row[1].strip()) for row in rows if len(row) >= 2]
+    return _import_cards(name, [_new_card(front, back) for front, back in fields if front and back])
+
+def _import_cards(name, cards):
+    if not cards: return False
+    with _conn: _insert_cards(_conn, _create_deck(name), cards)
+    return True
+
+class UnsupportedAnkiFormat(Exception):
+    """The package uses Anki's newer, compressed format."""
+
+def _import_anki_media(extracted_dir):
+    """
+    Copies the package's media into ASSETS_DIR and returns {name in package: saved name}.
+    The names come from an untrusted file, so any folder part ('../../x') is dropped,
+    and existing assets are never overwritten.
+    """
+    saved = {}
+    try:
+        with open(os.path.join(extracted_dir, "media"), "r", encoding="utf-8") as f:
+            media_map = json.load(f)
+        items = list(media_map.items())
+    except (OSError, ValueError, AttributeError):
+        return saved # No media, or a newer format we can't read
+    for key, original in items:
+        if not isinstance(original, str) or os.path.basename(key) != key: continue
+        flat_name = os.path.basename(original.replace("\\", "/"))
+        source = os.path.join(extracted_dir, key)
+        if flat_name in ("", ".", "..") or not os.path.isfile(source): continue
+        final = save_asset(source, flat_name)
+        if final: saved[original] = final
+    return saved
 
 def import_anki_apkg(path, name):
+    """Returns False if there are no cards in the file. Raises UnsupportedAnkiFormat."""
     if not path or not os.path.exists(path): return False
     try:
         with tempfile.TemporaryDirectory() as temp_dir:
             with zipfile.ZipFile(path, 'r') as z:
                 z.extractall(temp_dir)
-            media_map_file = os.path.join(temp_dir, "media")
-            if os.path.exists(media_map_file):
-                try:
-                    with open(media_map_file, "r") as f:
-                        media_map = json.load(f)
-                    for k, v in media_map.items():
-                        src = os.path.join(temp_dir, k)
-                        dst = os.path.join(ASSETS_DIR, v)
-                        if os.path.exists(src): shutil.copy(src, dst)
-                except: pass
-            db_path = os.path.join(temp_dir, "collection.anki2")
+            # In newer packages collection.anki2 only holds a "please update Anki" note.
+            # The real cards are in .anki21 (readable) or .anki21b (compressed).
+            if os.path.exists(os.path.join(temp_dir, "collection.anki21b")):
+                raise UnsupportedAnkiFormat()
+            db_path = os.path.join(temp_dir, "collection.anki21")
+            if not os.path.exists(db_path):
+                db_path = os.path.join(temp_dir, "collection.anki2")
             if not os.path.exists(db_path): return False
+            media_names = _import_anki_media(temp_dir)
             conn = sqlite3.connect(db_path)
             cursor = conn.cursor()
             cursor.execute("SELECT flds FROM notes")
@@ -596,7 +832,11 @@ def import_anki_apkg(path, name):
                     front_raw = fields[0]
                     back_raw = fields[1]
                     img_match = re.search(r'<img src="([^"]+)"', front_raw + back_raw)
-                    image_file = img_match.group(1) if img_match else None
+                    # Only accept images that came with the package
+                    image_file = None
+                    if img_match:
+                        src = html.unescape(img_match.group(1))
+                        image_file = media_names.get(src) or media_names.get(unquote(src))
                     # OLD LINE:
                     # clean_f = re.sub(r'<[^>]+>', '', front_raw).strip()
                     # clean_b = re.sub(r'<[^>]+>', '', back_raw).strip()
@@ -606,116 +846,33 @@ def import_anki_apkg(path, name):
                     clean_b = html.unescape(re.sub(r'<[^>]+>', '', back_raw)).strip()
                     
                     if clean_f and clean_b:
-                        cards.append({
-                            "id": str(datetime.datetime.now().timestamp())+str(len(cards)),
-                            "front": clean_f, "back": clean_b, "image": image_file,
-                            "bucket": 0, "suspended": False, "next_review": None, "hint": ""
-                        })
+                        cards.append(_new_card(clean_f, clean_b, image_file))
             conn.close()
-            if cards:
-                fname = create_empty_deck(name)
-                save_deck(fname, cards)
-                return True
+            return _import_cards(name, cards)
+    except UnsupportedAnkiFormat:
+        raise
     except Exception as e:
         print(f"Anki Import Error: {e}")
         return False
     return False
 
-def export_deck_to_csv(fname, path):
-    cards = load_deck(fname)
+def export_deck_to_csv(deck_id, path):
     try:
         with open(path, 'w', newline='', encoding='utf-8') as f:
-            writer = csv.writer(f)
-            for c in cards: writer.writerow([c.get('front',''), c.get('back','')])
+            csv.writer(f).writerows((c["front"], c["back"]) for c in load_deck(deck_id))
         return True
-    except: return False
+    except OSError as e:
+        print(f"Export failed: {e}")
+        return False
 
-def export_deck_to_json(fname, path):
+def export_deck_to_json(deck_id, path):
     try:
-        shutil.copy(os.path.join(DATA_DIR, fname), path)
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump([{**c, "id": str(c["id"])} for c in load_deck(deck_id)], f, indent=2)
         return True
-    except: return False
-
-def rename_deck(old_filename, new_display_name):
-    """
-    Renames a deck file and updates all references in history and meta files.
-    Returns the new filename.
-    """
-    # 1. Generate new safe filename
-    safe = "".join([c for c in new_display_name if c.isalnum() or c in (' ', '_')]).strip()
-    new_filename = f"{safe.lower().replace(' ', '_')}.json"
-    
-    if new_filename == old_filename:
-        return old_filename
-        
-    old_path = os.path.join(DATA_DIR, old_filename)
-    new_path = os.path.join(DATA_DIR, new_filename)
-    
-    if os.path.exists(new_path):
-        return None # Prevent overwriting existing deck
-        
-    try:
-        # 2. Rename the actual file
-        os.rename(old_path, new_path)
-        
-        # 3. Update Category Meta (deck_meta.json)
-        if os.path.exists(DECK_META_FILE):
-            with open(DECK_META_FILE, "r") as f:
-                meta = json.load(f)
-            if old_filename in meta:
-                meta[new_filename] = meta.pop(old_filename)
-                with open(DECK_META_FILE, "w") as f:
-                    json.dump(meta, f)
-                    
-        # 4. Update History (history.json)
-        if os.path.exists(HISTORY_FILE):
-            with open(HISTORY_FILE, "r") as f:
-                history = json.load(f)
-            changed = False
-            for entry in history:
-                if entry.get("deck") == old_filename:
-                    entry["deck"] = new_filename
-                    changed = True
-            if changed:
-                with open(HISTORY_FILE, "w") as f:
-                    json.dump(history, f, indent=2)
-                    
-        return new_filename
-    except Exception as e:
-        print(f"Rename failed: {e}")
-        return None
-
-def rename_category(old_name, new_name):
-    """
-    Renames a category in the list and updates all decks assigned to it.
-    """
-    if old_name == "Uncategorized": return False # Can't rename default
-    
-    # 1. Update Categories List
-    cats = get_categories()
-    if old_name in cats:
-        idx = cats.index(old_name)
-        cats[idx] = new_name
-        with open(CATEGORIES_FILE, "w") as f:
-            json.dump(cats, f)
-            
-    # 2. Update references in Deck Meta
-    if os.path.exists(DECK_META_FILE):
-        try:
-            with open(DECK_META_FILE, "r") as f:
-                meta = json.load(f)
-            changed = False
-            for filename, cat in meta.items():
-                if cat == old_name:
-                    meta[filename] = new_name
-                    changed = True
-            if changed:
-                with open(DECK_META_FILE, "w") as f:
-                    json.dump(meta, f)
-            return True
-        except:
-            return False
-    return True
+    except OSError as e:
+        print(f"Export failed: {e}")
+        return False
 
 def create_tutorial_deck():
     """Generates a comprehensive tutorial deck for first-time users."""
@@ -723,92 +880,90 @@ def create_tutorial_deck():
     # 1. Ensure the Category exists
     add_category("FlipStack Tutorial")
 
-    # 2. Create the empty deck and CAPTURE the sanitized filename
-    # This function returns "welcome_to_flipstack.json"
-    deck_name = create_empty_deck("Welcome to FlipStack", "FlipStack Tutorial")
-    
-    # 3. Check if we actually need to populate it
-    # (If cards exist, we assume it's done to avoid duplicates)
-    existing_cards = load_deck(deck_name)
-    if len(existing_cards) > 0:
-        return deck_name
+    # 2. Don't create it twice (e.g. if the settings file was reset)
+    name = "Welcome to FlipStack"
+    for deck in get_decks():
+        if deck["name"].casefold() == name.casefold(): return deck["id"]
 
-    # 4. Add cards using the CORRECT sanitized filename
+    # 3. Create the empty deck
+    deck_id = create_empty_deck(name, "FlipStack Tutorial")
+
+    # 4. Add cards
     
     # --- BASICS ---
-    add_card_to_deck(deck_name, 
+    add_card_to_deck(deck_id,
         "**Welcome to FlipStack!**\n\nHow do you flip a card to see the answer?", 
         "**Tap anywhere** on the card if on mobile, or click/tap the Show Answer button below. You can also press **Space** on your keyboard.\n\n(Try it now!)", 
         None, None, ["tutorial", "basics"], "Tap to Flip")
 
     # Card 2: Grading (Swipe Gestures)
-    add_card_to_deck(deck_name, 
+    add_card_to_deck(deck_id,
         "**How do you grade a card?**\n\n(Try swiping this card now!)", 
         "You can use the buttons below, or **Swipe** the card:\n\n• **Swipe Right:** Good (Green)\n• **Swipe Up:** Hard (Yellow)\n• **Swipe Left:** Miss (Red)", 
         None, None, ["tutorial", "gestures"], "Swipe to Grade")
 
     # Card 3: Mobile Navigation
-    add_card_to_deck(deck_name, 
+    add_card_to_deck(deck_id,
         "**Where are the Deck and Category Options?**\n\n(Edit Deck, Rename, Export, Delete)", 
         "In the Library list, tap the **Menu Icon (⋮)** on the right side of any deck or category row.", 
         None, None, ["tutorial", "navigation"], None)
 
     # --- 2. STUDY MODES ---
-    add_card_to_deck(deck_name, 
+    add_card_to_deck(deck_id,
         "What is **Cram Mode**?",
         "Click the **Storm** icon (cloud with lightning) in the study header toolbar above.\n\nThis lets you review **all** cards in the deck immediately, ignoring the daily schedule. Useful for last-minute exam prep!",
         None, None, ["study-modes"], "Storm Icon")
 
-    add_card_to_deck(deck_name, 
+    add_card_to_deck(deck_id,
         "What is **Reverse Mode**?",
         "Click the **Rotate** icon (circular arrow) in the study header toolbar above to swap the Front and Back of cards temporarily.\n\nGreat for testing your knowledge from both directions.",
         None, None, ["study-modes"], "Rotate Icon")
 
-    add_card_to_deck(deck_name, 
+    add_card_to_deck(deck_id,
         "How do you **Shuffle** cards?",
         "Click the **Shuffle** icon (crossed arrows) in the study header toolbar above to randomize the order of the remaining cards in your current session.",
         None, None, ["study-modes"], "Randomize")
 
     # --- 3. EDITING & IMAGES ---
-    add_card_to_deck(deck_name, 
+    add_card_to_deck(deck_id,
         "How do you **Edit** a card while studying?",
         "Click the **Pencil Icon** in the top-right corner of the card area.\n\nYou can also edit the entire deck via the Library menu.",
         None, None, ["editing"], "Pencil Icon")
 
-    add_card_to_deck(deck_name, 
+    add_card_to_deck(deck_id,
         "**Did you know?**\n\nWhat happens if you tap an image on a card?", 
         "It opens in a **Lightbox**!\n\nThis lets you zoom in and view large diagrams clearly, even on small screens.", 
         None, None, ["images"], "Zoom")
 
     # --- 4. DATA MANAGEMENT ---
-    add_card_to_deck(deck_name, 
+    add_card_to_deck(deck_id,
         "How do you see **Performance Stats**?",
         "In the Library list, tap the **Menu Icon (⋮)** next to any deck and select **View Stats**.\n\nThis shows your study history and retention rates.",
         None, None, ["data"], "Kebab Menu")
 
-    add_card_to_deck(deck_name, 
+    add_card_to_deck(deck_id,
         "How do you **Import** decks?",
         "Open the **Main Menu (≡)** at the top-right of the Library and select **Import Deck**.\n\nWe support **CSV** files and **Anki (.apkg)** packages.",
         None, None, ["data"], "Hamburger Menu")
 
-    add_card_to_deck(deck_name, 
+    add_card_to_deck(deck_id,
         "How do you **Backup** your data?",
         "Open the **Main Menu (≡)** and select **Backup Data**.\n\nThis creates a full ZIP backup of all your decks and media.",
         None, None, ["data"], "Hamburger Menu")
 
     # --- 5. SETTINGS ---
-    add_card_to_deck(deck_name, 
+    add_card_to_deck(deck_id,
         "How do you toggle **Dark/Light Mode**?",
         "Click the **Sun/Moon** icon in the main toolbar at the top of the Library screen.",
         None, None, ["appearance"], "Toolbar")
 
-    add_card_to_deck(deck_name, 
+    add_card_to_deck(deck_id,
         "How do you turn **Sound Effects** On/Off?",
         "Click the **Speaker** icon in the main toolbar to mute app sounds (flip/grade effects).\n\n(Note: This does not mute audio attached to specific cards.)",
         None, None, ["settings"], "Toolbar")
 
-    add_card_to_deck(deck_name, 
+    add_card_to_deck(deck_id,
         "How do you change the **Font**?",
         "Open the **Main Menu (≡)** and select **Text Settings**.\n\nYou can adjust the font family and size for all cards to improve readability.",
         None, None, ["appearance"], "Hamburger Menu")
-    return deck_name
+    return deck_id
