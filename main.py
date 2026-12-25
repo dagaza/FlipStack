@@ -1177,7 +1177,7 @@ class FlipStackWindow(Adw.ApplicationWindow):
             "Create Categories and Decks to organize your flashcards.\nUse tags (e.g. #history) to group cards across decks.")
         
         add_section("🧠 Study Modes", 
-            "• <b>Standard:</b> Spaced Repetition (Leitner system) for efficient retention.\n• <b>Cram:</b> Review all cards instantly.\n• <b>Reverse:</b> Flip Question/Answer sides.")
+            "• <b>Standard:</b> Spaced Repetition (Leitner system) for efficient retention.\n• <b>Cram:</b> Review all cards instantly.\n• <b>Reverse:</b> Flip Question/Answer sides.\n• <b>Time Attack:</b> Know each answer before its time runs out. Only for practice, like Cram.")
         
         add_section("📊 Grading", 
             "• <b>Good (Green):</b> Card returns later.\n• <b>Hard (Yellow):</b> Card returns sooner.\n• <b>Miss (Red):</b> Card starts over, and is due again today.")

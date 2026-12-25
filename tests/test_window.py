@@ -16,7 +16,7 @@ except (ImportError, ValueError):
 
 if HAS_DISPLAY:
     import main
-    from gi.repository import Adw, Gio, GLib
+    from gi.repository import Adw, Gdk, Gio, GLib
 
 
 @unittest.skipUnless(HAS_DISPLAY, "needs GTK 4 and a display")
@@ -468,6 +468,177 @@ class WindowTest(DataTest):
         self.wait(0.25)
         self.assertEqual(len(db.get_deck_history(session.deck_id)), 1)
         self.assertEqual(self.current(session), "q1")
+
+    # --- Time attack ---
+    def time_attack(self, *cards, start=True):
+        """Opens a deck in time attack, with a clock that only moves when self.now changes."""
+        self.now = 100
+        session = self.study(*cards)
+        session.is_in_use = lambda: True # The window is never shown
+        session.btn_time.set_active(True)
+        if start: self.start(session)
+        return session
+
+    def start(self, session):
+        session.start_round()
+        session.round._now = lambda: self.now
+        session.round.ask()
+        session.update_clock()
+
+    def answer_after(self, session, seconds, rating):
+        self.now += seconds
+        session.flip_card()
+        self.rate(session, rating)
+        session.finish_pending_rating()
+
+    def page(self, session): return session.card_stack.get_visible_child_name()
+
+    def test_time_attack_is_only_practice(self):
+        session = self.time_attack({}, {}, {"next_review": "2999-01-01"}, {"suspended": 1})
+        before = db.load_deck(session.deck_id)
+        self.assertEqual(len(session.cards), 3) # Also cards that aren't due, but not the suspended one
+        self.answer_after(session, 2, 3)
+        self.answer_after(session, 4, 2)
+        self.answer_after(session, 1, 1)
+        self.assertEqual(self.page(session), "result")
+        self.assertEqual(session.page_result.get_title(), "2 of 3 known in time")
+        self.assertIn("2.3 s on average · 2 in a row", session.page_result.get_description())
+        self.assertEqual(db.load_deck(session.deck_id), before)
+        self.assertEqual(db._conn.execute("SELECT COUNT(*) FROM reviews").fetchone()[0], 0)
+        self.assertEqual(db.load_stats()["streak"], 0)
+
+    def test_time_runs_out(self):
+        session = self.time_attack({}, {})
+        self.now += 9.9
+        self.assertTrue(session.on_clock_tick())
+        self.assertEqual(self.page(session), "front")
+        self.now += 0.1
+        self.assertFalse(session.on_clock_tick())
+        self.assertEqual(self.page(session), "back")
+        self.assertFalse(session.btn_good.get_sensitive())
+        self.assertEqual(session.lbl_countdown.get_label(), "Time's up")
+
+        session.btn_flip.emit("clicked") # A click or key press that came just too late
+        session.on_key_pressed(None, Gdk.KEY_space, 0, 0)
+        session.rate_card(2)
+        self.assertIsNone(session.pending_rating)
+
+        session.input_locked = False
+        session.on_key_pressed(None, Gdk.KEY_1, 0, 0)
+        session.on_swipe(None, 500, 0)
+        self.assertIsNone(session.pending_rating)
+        session.on_key_pressed(None, Gdk.KEY_2, 0, 0)
+        session.finish_pending_rating()
+        self.assertEqual((session.current_index, session.round.known), (1, 0))
+        session.flip_card()
+        self.assertTrue(session.btn_good.get_sensitive()) # Only blocked for the late card
+
+    def test_answer_after_the_deadline_is_late(self):
+        """Even if the screen hasn't been updated since the time ran out."""
+        session = self.time_attack({})
+        self.now += 10.01
+        session.flip_card()
+        self.assertFalse(session.round.in_time)
+
+    def test_hint_in_time_attack(self):
+        session = self.time_attack({"hint": "a hint"})
+        session.on_hint_clicked(None)
+        self.now += 1
+        session.flip_card()
+        self.assertTrue(session.round.in_time)
+        self.assertFalse(session.btn_good.get_sensitive())
+
+    def test_clock_pauses(self):
+        session = self.time_attack({}, {})
+        self.now += 3
+        session.show_card_dialog("add")
+        self.assertEqual(session.lbl_countdown.get_label(), "Paused")
+        self.now += 60
+        self.dialogs.pop().response("cancel")
+        self.wait(0.3)
+        self.assertTrue(session.round.is_running)
+        self.assertEqual(session.round.left, 7)
+
+        session.is_in_use = lambda: False # Another window
+        session.update_clock()
+        self.now += 60
+        self.assertEqual((session.round.left, session.clock_tick), (7, 0))
+        session.is_in_use = lambda: True
+        session.update_clock()
+        self.now += 1
+        self.assertEqual(session.round.left, 6)
+
+    def test_changing_cards_during_a_round(self):
+        session = self.time_attack({}, {})
+        self.assertFalse(session.btn_card_edit.get_sensitive()) # Would show the answer
+        self.now += 2
+        self.save_card_dialog(session, front="added")
+        self.assertEqual((self.page(session), len(session.cards), session.round.used), ("front", 2, 2))
+        self.wait(0.3)
+        session.flip_card()
+        self.assertTrue(session.btn_card_edit.get_sensitive())
+        self.save_card_dialog(session, session.cards[0], front="edited")
+        self.assertEqual((self.page(session), session.lbl_back_ctx.get_text()), ("back", "edited"))
+        self.wait(0.3)
+
+        db.delete_card(session.cards[1]["id"]) # Elsewhere
+        session.sync_cards()
+        self.rate(session, 3); session.finish_pending_rating()
+        self.answer_after(session, 1, 3)
+        self.assertEqual(session.page_result.get_title(), "2 of 2 known in time")
+
+    def test_leaving_a_round(self):
+        session = self.time_attack({}, {})
+        self.answer_after(session, 1, 3)
+        session.btn_time.set_active(False)
+        self.assertEqual((session.round, session.clock_tick, session.current_index, len(session.cards)), (None, 0, 0, 2))
+        self.assertFalse(session.countdown.get_visible())
+        self.assertTrue(session.btn_cram.get_sensitive() and session.btn_card_edit.get_sensitive())
+        self.assertIsNone(db.load_time_attack_record(session.deck_id, 10)) # Only finished rounds count
+        self.rate(session, 3); session.finish_pending_rating()
+        self.assertEqual(db._conn.execute("SELECT COUNT(*) FROM reviews").fetchone()[0], 1) # The usual mode saves again
+
+        session.btn_time.set_active(True)
+        self.start(session)
+        self.win.on_dashboard_clicked(None)
+        self.assertEqual(self.open_screens(self.win), [])
+
+    def test_time_attack_records_and_time(self):
+        session = self.time_attack({}, {})
+        for seconds, text in ((4, "record to beat"), (3, "New record!"), (5, "Your record: 2 of 2, 3.0 s on average")):
+            self.answer_after(session, seconds, 3); self.answer_after(session, seconds, 3)
+            self.assertIn(text, session.page_result.get_description())
+            self.start(session)
+        session.close_round()
+        session.on_time_limit_toggled(mock.Mock(get_active=lambda: True), 5)
+        self.assertEqual(session.lbl_record.get_label(), "No record yet for this time")
+        self.win.settings["theme"] = "dark"; db.save_settings(self.win.settings)
+        self.assertEqual(db.load_time_limit(), 5)
+
+    def test_time_attack_without_cards(self):
+        session = self.time_attack({"suspended": 1}, start=False)
+        self.assertFalse(session.btn_start.get_sensitive())
+        session.start_round()
+        self.assertEqual((self.page(session), session.round), ("setup", None))
+        session = self.time_attack(start=False)
+        self.assertEqual(self.page(session), "void")
+
+    def test_time_attack_reversed(self):
+        session = self.time_attack({}, {}, start=False)
+        session.btn_rev.set_active(True)
+        self.start(session)
+        self.assertEqual(session.lbl_front.get_text(), session.cards[0]["back"])
+        self.assertFalse(session.btn_rev.get_sensitive()) # Would ask the card again with a new clock
+
+    def test_shortcuts_do_nothing_without_a_card(self):
+        session = self.study({"next_review": "2999-01-01"})
+        self.assertEqual(self.page(session), "empty")
+        session.on_key_pressed(None, Gdk.KEY_space, 0, 0)
+        self.assertEqual(self.page(session), "empty")
+        session = self.study({})
+        self.rate(session, 3); session.finish_pending_rating()
+        for key in (Gdk.KEY_1, Gdk.KEY_2, Gdk.KEY_3): session.on_key_pressed(None, key, 0, 0)
+        self.assertIsNone(session.pending_rating)
 
     def test_import_says_what_happened(self):
         win = self.open_window()

@@ -1,5 +1,7 @@
 import gi
 import data_engine as db
+import time_attack
+import math
 from datetime import datetime
 import uuid
 import random
@@ -32,6 +34,10 @@ class StudySession(Gtk.Box):
         self.has_finished_deck = False  # <--- Prevents double audio
         self.is_editing = False
         self.pending_rating = None      # (rating, timer) while the flash is showing
+        self.no_good_reason = None      # Why this card can't be rated Good
+        self.is_time_attack = False
+        self.round = None               # The time_attack.Round, from its start until its result is closed
+        self.clock_tick = 0             # Updates the countdown while it's running
         # ------------------------
 
         self.setup_css()
@@ -48,6 +54,10 @@ class StudySession(Gtk.Box):
         self.add_controller(self.key_controller)
 
         self.setup_gestures()
+
+        # The countdown pauses while this screen or its window isn't in use
+        self.connect("map", self.on_map)
+        self.connect_after("unmap", self.on_unmap) # Before that, it still counts as mapped
 
     def setup_css(self):
         css_provider = Gtk.CssProvider()
@@ -67,6 +77,13 @@ class StudySession(Gtk.Box):
             .audio-btn-large { padding: 10px; border-radius: 50%; background: alpha(currentColor, 0.1); color: #3584e4; }
             .audio-btn-large:hover { background: alpha(#3584e4, 0.2); }
             .hint-text { color: mix(#b04fc4, @card_fg_color, 0.3); font-weight: bold; } /* Darker in light mode, lighter in dark mode */
+
+            .countdown { font-size: 13px; font-weight: bold; font-feature-settings: "tnum"; }
+            .countdown trough, .countdown progress { min-height: 6px; border-radius: 3px; }
+            .countdown progress { background: @accent_bg_color; transition: background-color 250ms; }
+            .countdown.low progress { background: #f5c211; }
+            .countdown.critical progress { background: #ed333b; }
+            .countdown.critical label { color: @error_color; }
 
             /* THE CARD. Its edge glows in the color of the rating, or violet once a hint was used.
                The colors appear quickly, then fade slowly while the next card slides in. */
@@ -101,9 +118,10 @@ class StudySession(Gtk.Box):
         header.append(title)
         
         # Buttons (Compact)
-        btn_rev = Gtk.ToggleButton(icon_name="object-rotate-left-symbolic"); btn_rev.set_tooltip_text("Reverse Mode"); btn_rev.add_css_class("flat"); btn_rev.connect("toggled", self.on_reverse_toggled); header.append(btn_rev)
-        btn_cram = Gtk.ToggleButton(icon_name="weather-storm-symbolic"); btn_cram.set_tooltip_text("Cram Mode"); btn_cram.add_css_class("flat"); btn_cram.connect("toggled", self.on_cram_toggled); header.append(btn_cram)
-        btn_shuf = Gtk.Button(icon_name="media-playlist-shuffle-symbolic"); btn_shuf.set_tooltip_text("Shuffle"); btn_shuf.add_css_class("flat"); btn_shuf.connect("clicked", self.on_shuffle_clicked); header.append(btn_shuf)
+        self.btn_rev = btn_rev = Gtk.ToggleButton(icon_name="object-rotate-left-symbolic"); btn_rev.set_tooltip_text("Reverse Mode"); btn_rev.add_css_class("flat"); btn_rev.connect("toggled", self.on_reverse_toggled); header.append(btn_rev)
+        self.btn_cram = btn_cram = Gtk.ToggleButton(icon_name="weather-storm-symbolic"); btn_cram.set_tooltip_text("Cram Mode"); btn_cram.add_css_class("flat"); btn_cram.connect("toggled", self.on_cram_toggled); header.append(btn_cram)
+        self.btn_time = Gtk.ToggleButton(icon_name="alarm-symbolic", tooltip_text="Time Attack", css_classes=["flat"]); self.btn_time.connect("toggled", self.on_time_attack_toggled); header.append(self.btn_time)
+        self.btn_shuf = btn_shuf = Gtk.Button(icon_name="media-playlist-shuffle-symbolic"); btn_shuf.set_tooltip_text("Shuffle"); btn_shuf.add_css_class("flat"); btn_shuf.connect("clicked", self.on_shuffle_clicked); header.append(btn_shuf)
         btn_add = Gtk.Button(icon_name="list-add-symbolic"); btn_add.set_tooltip_text("Add Card"); btn_add.add_css_class("flat"); btn_add.connect("clicked", self.on_add_clicked); header.append(btn_add)
         
         self.append(header); self.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
@@ -113,7 +131,7 @@ class StudySession(Gtk.Box):
         prog_row.set_margin_top(5); prog_row.set_margin_bottom(5)
         
         # Center: Progress Stack
-        prog_stack = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        self.prog_stack = prog_stack = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
         self.progress_bar = Gtk.ProgressBar()
         self.progress_bar.set_size_request(200, -1) 
         self.progress_bar.set_halign(Gtk.Align.CENTER)
@@ -138,7 +156,13 @@ class StudySession(Gtk.Box):
 
         # --- STAGE: the card, with the buttons below it ---
         self.card_stack = Gtk.Stack(transition_duration=250, vexpand=True, hhomogeneous=False)
-        self.toast_overlay = Adw.ToastOverlay(child=self.card_stack) # The window's own would cover the rating buttons
+        self.countdown = Gtk.Box(spacing=12, margin_top=14, margin_start=20, margin_end=20, visible=False, css_classes=["countdown"])
+        self.countdown_bar = Gtk.ProgressBar(hexpand=True, valign=Gtk.Align.CENTER)
+        self.lbl_countdown = Gtk.Label(width_chars=9, xalign=1)
+        self.countdown.append(self.countdown_bar); self.countdown.append(self.lbl_countdown)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        card.append(self.countdown); card.append(self.card_stack)
+        self.toast_overlay = Adw.ToastOverlay(child=card) # The window's own would cover the rating buttons
         self.card_frame = Adw.Bin(child=self.toast_overlay) # Stays in place while its content changes
 
         self.action_stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=150)
@@ -153,7 +177,10 @@ class StudySession(Gtk.Box):
         all_cards = db.load_deck(self.deck_id)
         self.total_cards_in_deck = len(all_cards) # <--- NEW: Track total size
         self.known_ids = {c["id"] for c in all_cards}
-        if self.is_cram_mode: self.cards = all_cards; random.shuffle(self.cards)
+        if self.is_time_attack:
+            playable = [c for c in all_cards if not c.get("suspended")]
+            self.cards = random.sample(playable, min(len(playable), time_attack.CARDS_PER_ROUND))
+        elif self.is_cram_mode: self.cards = all_cards; random.shuffle(self.cards)
         else:
             today = datetime.today().isoformat()
             due = [c for c in all_cards if not c.get("suspended") and (not c.get("next_review") or c.get("next_review") <= today)]
@@ -165,13 +192,17 @@ class StudySession(Gtk.Box):
         (load_cards() would drop the cards rated so far, so current_index would
         point further ahead and skip cards.)
         """
+        if self.is_time_attack and not self.round: self.load_cards(); return
         saved = {c["id"]: c for c in db.load_deck(self.deck_id)}
+        self.total_cards_in_deck = len(saved)
+        if self.round: # Always keeps the cards it started with. New ones can be in the next round
+            self.cards = [saved.get(c["id"], c) for c in self.cards]
+            return
         done = [saved[c["id"]] for c in self.cards[:self.current_index] if c["id"] in saved]
         left = [saved[c["id"]] for c in self.cards[self.current_index:] if c["id"] in saved]
         new = [c for c in saved.values() if c["id"] not in self.known_ids]
         self.cards = done + left + new
         self.current_index = len(done)
-        self.total_cards_in_deck = len(saved)
         self.known_ids |= set(saved)
     
     def setup_views(self):
@@ -184,7 +215,11 @@ class StudySession(Gtk.Box):
         # 1. Empty
         page = Adw.StatusPage(icon_name="edit-copy-symbolic", title="Deck Complete", description="No cards due right now.")
         btn_cram = Gtk.Button(label="Review All Cards"); btn_cram.add_css_class("pill")
-        btn_cram.connect("clicked", lambda x: self.on_cram_toggled(None, force_on=True)); page.set_child(btn_cram)
+        btn_cram.connect("clicked", lambda x: self.on_cram_toggled(None, force_on=True))
+        btn_time = Gtk.Button(label="Time Attack", css_classes=["pill"])
+        btn_time.connect("clicked", lambda b: self.btn_time.set_active(True))
+        choices = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, halign=Gtk.Align.CENTER)
+        choices.append(btn_cram); choices.append(btn_time); page.set_child(choices)
         self.card_stack.add_named(page, "empty")
 
         # 2. Done
@@ -263,6 +298,39 @@ class StudySession(Gtk.Box):
         rate_button("Miss", "3", 1)
         self.action_stack.add_named(btn_box, "rate")
 
+        # 6. Time attack: before and after a round
+        def button(label, action, *css_classes):
+            btn = Gtk.Button(label=label, css_classes=["pill", *css_classes], halign=Gtk.Align.CENTER)
+            btn.connect("clicked", lambda b: action())
+            return btn
+
+        self.page_setup = Adw.StatusPage(icon_name="alarm-symbolic", title="Time Attack", css_classes=["compact"])
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, halign=Gtk.Align.CENTER)
+        limits = Gtk.Box(css_classes=["linked"], halign=Gtk.Align.CENTER)
+        self.time_limit = db.load_time_limit()
+        first = None
+        for seconds in time_attack.LIMITS:
+            btn = Gtk.ToggleButton(label=f"{seconds} s", group=first, active=seconds == self.time_limit)
+            btn.set_size_request(64, -1)
+            btn.update_property([Gtk.AccessibleProperty.LABEL], [f"{seconds} seconds per card"])
+            btn.connect("toggled", self.on_time_limit_toggled, seconds)
+            limits.append(btn)
+            first = first or btn
+        self.lbl_record = Gtk.Label(css_classes=["dim-label"], wrap=True, justify=Gtk.Justification.CENTER)
+        self.btn_start = button("Start", self.start_round, "suggested-action")
+        self.btn_start.set_size_request(200, -1)
+        for widget in (limits, self.lbl_record, self.btn_start): box.append(widget)
+        self.page_setup.set_child(box); self.card_stack.add_named(self.page_setup, "setup")
+
+        self.page_result = Adw.StatusPage(icon_name="alarm-symbolic", css_classes=["compact"])
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=15, halign=Gtk.Align.CENTER)
+        row = Gtk.Box(spacing=10, halign=Gtk.Align.CENTER)
+        row.append(button("Change Time", self.close_round))
+        row.append(button("Exit", lambda: self.btn_time.set_active(False)))
+        btn_again = button("Play Again", self.start_round, "suggested-action"); btn_again.set_size_request(200, -1)
+        box.append(row); box.append(btn_again)
+        self.page_result.set_child(box); self.card_stack.add_named(self.page_result, "result")
+
     def show_page(self, name):
         """Shows a side of the card, or one of the messages (which aren't on a card)."""
         is_card = name in ("front", "back")
@@ -273,6 +341,7 @@ class StudySession(Gtk.Box):
         margin = 16 if is_card else 0 # The messages need the full width on phones
         self.stage.set_margin_start(margin); self.stage.set_margin_end(margin)
         self.action_stack.set_visible(is_card)
+        self.countdown.set_visible(is_card and bool(self.round))
         if is_card: self.action_stack.set_visible_child_name("rate" if name == "back" else "flip")
         self.card_stack.set_visible_child_name(name)
 
@@ -285,11 +354,15 @@ class StudySession(Gtk.Box):
             if css_class == color: self.card_frame.add_css_class(css_class)
             else: self.card_frame.remove_css_class(css_class)
 
+    @property
+    def card_is_shown(self): return self.card_stack.get_visible_child_name() in ("front", "back")
+
     def refresh_view(self):
         # Reset input lock so user can interact with the new card
         self.input_locked = False 
         
         self.hint_used = False
+        self.no_good_reason = None
         self.set_edge(None)
         total = len(self.cards)
         
@@ -297,18 +370,25 @@ class StudySession(Gtk.Box):
         if total > 0: self.progress_bar.set_fraction(self.current_index / total); self.lbl_progress.set_label(f"{self.current_index + 1} / {total}")
         else: self.progress_bar.set_fraction(0); self.lbl_progress.set_label("0 / 0")
         
-        self.btn_card_edit.set_visible(self.cards and self.current_index < len(self.cards))
+        is_setup = self.is_time_attack and not self.round
+        self.prog_stack.set_visible(not is_setup)
+        self.btn_card_edit.set_visible(bool(self.cards) and self.current_index < len(self.cards) and not is_setup)
+        self.btn_card_edit.set_sensitive(not self.round) # The dialog would show the answer
+        for btn in (self.btn_cram, self.btn_shuf): btn.set_sensitive(not self.is_time_attack)
+        self.btn_rev.set_sensitive(not self.round or self.current_index >= total)
         
         if self.total_cards_in_deck == 0: 
             self.show_page("void")
             self.lbl_progress.set_label("0 / 0")
             return
 
+        if is_setup: self.show_setup(); return
+
         if not self.cards: self.show_page("empty"); return
 
         # --- FIX: DOUBLE AUDIO PREVENTION ---
         if self.current_index >= len(self.cards): 
-            self.show_page("done")
+            self.show_page("result" if self.round else "done")
             self.lbl_progress.set_label(f"{total} / {total}")
             
             # Only play sound if NOT already finished
@@ -321,6 +401,14 @@ class StudySession(Gtk.Box):
         # Reset finish flag if we are viewing cards again
         self.has_finished_deck = False
         
+        self.fill_card()
+        for scroll in (self.scroll_front, self.scroll_back): scroll.get_vadjustment().set_value(0)
+        self.is_flipped = False
+        self.show_page("front")
+        if self.round: self.round.ask(); self.update_clock()
+        if self.get_mapped(): self.focus_card() # Don't steal focus if another screen is open
+
+    def fill_card(self):
         card = self.cards[self.current_index]
         f_text = card["back"] if self.is_reverse_mode else card["front"]; b_text = card["front"] if self.is_reverse_mode else card["back"]
         self.lbl_front.set_markup(db.format_text(f_text)); self.lbl_back_ctx.set_markup(db.format_text(f_text)); self.lbl_back.set_markup(db.format_text(b_text))
@@ -343,40 +431,45 @@ class StudySession(Gtk.Box):
         audio_visible = False
         if card.get("audio") and db.get_asset_path(card["audio"]): audio_visible = True
         self.btn_audio_front.set_visible(audio_visible); self.btn_audio_back.set_visible(audio_visible)
-        for scroll in (self.scroll_front, self.scroll_back): scroll.get_vadjustment().set_value(0)
-        self.show_page("front"); self.is_flipped = False
-        if self.get_mapped(): self.focus_card() # Don't steal focus if another screen is open
 
     def focus_card(self):
         """Makes the study shortcuts (Space, 1, 2, 3) work without clicking the card first."""
-        if self.card_stack.get_visible_child_name() == "front": self.btn_flip.grab_focus()
+        page = self.card_stack.get_visible_child_name()
+        if page == "front": self.btn_flip.grab_focus()
+        elif page == "setup": self.btn_start.grab_focus()
 
     def on_hint_clicked(self, btn):
         self.hint_used = True
+        self.no_good_reason = "'Good' isn't available after using a hint."
         self.btn_hint.set_visible(False); self.lbl_hint.set_visible(True)
         self.set_edge("hint") # Until it's rated
         self.focus_card() # The focused button is gone
     
     def flip_card(self, *args):
         # Prevent flipping if already locked (though unlikely here)
-        if self.input_locked or self.is_editing: return # <--- ADD check here
+        if self.input_locked or self.is_editing or not self.card_is_shown: return
+        self.show_answer()
 
+    def show_answer(self):
+        is_late = bool(self.round) and not self.round.answer()
+        if is_late: self.no_good_reason = "'Good' isn't available after the time ran out."
+        focus = self.get_root().get_focus() if self.get_root() else None
         self.play_sound("flip")
-        self.show_page("back")
         self.is_flipped = True
-        self.scroll_back.grab_focus() # Otherwise "Good" gets the focus, and pressing Space again would rate the card
+        self.show_page("back")
+        self.btn_card_edit.set_sensitive(True)
+        self.update_clock()
+        # When time runs out, someone could be using another part of the window
+        if not is_late or not focus or focus.is_ancestor(self): self.scroll_back.grab_focus() # Otherwise "Good" gets the focus, and pressing Space again would rate the card
 
-        # Disable "Good" if hint used
-        if self.hint_used: 
-            self.btn_good.set_sensitive(False)
-            self.btn_good.set_tooltip_text("Disabled because Hint was used")
-        else: 
-            self.btn_good.set_sensitive(True)
-            self.btn_good.set_tooltip_text("")
+        self.btn_good.set_sensitive(not self.no_good_reason)
+        self.btn_good.set_tooltip_text(self.no_good_reason or "")
 
-        # FIX: Lock input for 300ms to prevent ghost clicks on grading buttons
+        # FIX: Lock input for 300ms to prevent ghost clicks on grading buttons.
+        # Longer when time runs out: a click on "Show Answer" may already be on its way,
+        # and "Hard" is now in the same place.
         self.input_locked = True
-        GLib.timeout_add(300, self._unlock_input)
+        GLib.timeout_add(700 if is_late else 300, self._unlock_input)
 
     def _unlock_input(self):
         self.input_locked = False
@@ -391,7 +484,7 @@ class StudySession(Gtk.Box):
         self.add_controller(swipe)
 
     def on_swipe(self, controller, vel_x, vel_y):
-        if self.input_locked or self.is_editing: return # <--- ADD check here
+        if self.input_locked or self.is_editing or not self.card_is_shown: return
         
         # Only handle swipes if we are looking at the BACK of a card
         if not self.is_flipped: 
@@ -405,17 +498,14 @@ class StudySession(Gtk.Box):
         else:
             # HORIZONTAL SWIPE
             if vel_x > 0: # Swipe Right -> Good
-                if not self.hint_used: 
-                    self.rate_card(3)
-                else: 
-                    # Feedback if they try to mark Good after using a hint
-                    self.show_message("Cannot swipe 'Good' when Hint is used.")
+                if self.no_good_reason: self.show_message(self.no_good_reason)
+                else: self.rate_card(3)
             elif vel_x < 0: # Swipe Left -> Miss
                 self.rate_card(1)
 
     def rate_card(self, rating):
         # 1. Check Lock
-        if self.input_locked or self.is_editing: return # <--- ADD check here
+        if self.input_locked or self.is_editing or not self.card_is_shown: return
         
         # 2. LOCK IMMEDIATELY to prevent accidental swipes (e.g. "Good" click + micro-swipe up)
         self.input_locked = True 
@@ -449,7 +539,10 @@ class StudySession(Gtk.Box):
         elif rating == 2: self.session_stats["hard"] += 1
         elif rating == 1: self.session_stats["miss"] += 1
         
-        if not self.is_cram_mode: 
+        if self.round: # Practice: isn't saved, and doesn't change when the card is due
+            self.round.rate(rating)
+            if self.current_index + 1 == len(self.cards): self.finish_round()
+        elif not self.is_cram_mode:
             is_leech = db.update_card_progress(self.cards[self.current_index]["id"], rating, self.session_id, self.hint_used)
             if is_leech:
                 self.show_message("Card suspended after 8 misses in a row. You can unsuspend it in Edit Deck.")
@@ -524,7 +617,7 @@ class StudySession(Gtk.Box):
         rem = self.cards[self.current_index:]; done = self.cards[:self.current_index]; random.shuffle(rem); self.cards = done + rem; self.refresh_view(); self.show_message("Cards Shuffled")
     
     def on_key_pressed(self, controller, keyval, keycode, state):
-        if self.input_locked or self.is_editing: return # <--- ADD check here
+        if self.input_locked or self.is_editing or not self.card_is_shown: return False
 
         if keyval == Gdk.KEY_space and not self.is_flipped: 
             self.flip_card()
@@ -537,17 +630,107 @@ class StudySession(Gtk.Box):
 
         if self.is_flipped:
             if keyval == Gdk.KEY_1:
-                # FIX: Check if hint was used before allowing "Good"
-                if self.hint_used:
-                    # Optional: Visual feedback that it's disabled
-                    self.show_message("Cannot score 'Good' when Hint is used.")
-                    return True
-                self.rate_card(3)
+                if self.no_good_reason: self.show_message(self.no_good_reason)
+                else: self.rate_card(3)
                 return True
             if keyval == Gdk.KEY_2: self.rate_card(2); return True
             if keyval == Gdk.KEY_3: self.rate_card(1); return True
         return False
     
+    # --- TIME ATTACK ---
+    def on_time_attack_toggled(self, btn):
+        self.finish_pending_rating()
+        self.is_time_attack = btn.get_active()
+        self.close_round()
+
+    def close_round(self):
+        """Back to the choice of time, or to the usual cards when time attack is off."""
+        self.round = None
+        self.update_clock()
+        self.has_finished_deck = False
+        self.current_index = 0
+        self.load_cards(); self.refresh_view()
+        if self.get_mapped(): self.focus_card()
+
+    def on_time_limit_toggled(self, btn, seconds):
+        if not btn.get_active(): return
+        self.time_limit = seconds
+        db.save_time_limit(seconds)
+        self.show_setup()
+
+    def describe_record(self):
+        record = db.load_time_attack_record(self.deck_id, self.time_limit)
+        return f"{record['known']} of {record['total']}, {record['average']:.1f} s on average" if record else None
+
+    def show_setup(self):
+        count = len(self.cards)
+        cards = f"{count} random cards" if count == time_attack.CARDS_PER_ROUND else f"{count} cards" if count != 1 else "1 card"
+        self.page_setup.set_description(f"{cards}. Know each answer before its time runs out.\nJust practice: your schedule stays the same."
+                                        if count else "All cards in this deck are suspended.")
+        record = self.describe_record()
+        self.lbl_record.set_label(f"Your record: {record}" if record else "No record yet for this time")
+        self.btn_start.set_sensitive(count > 0)
+        self.show_page("setup")
+
+    def start_round(self):
+        self.load_cards() # Draws other cards
+        if not self.cards: self.close_round(); return
+        self.round = time_attack.Round(self.time_limit, len(self.cards))
+        self.has_finished_deck = False
+        self.current_index = 0
+        self.refresh_view()
+
+    def finish_round(self):
+        r = self.round
+        had_record = self.describe_record() is not None
+        is_record = db.save_time_attack_result(self.deck_id, r.seconds, r.known, r.total, r.average)
+        self.page_result.set_title(f"{r.known} of {r.total} known in time")
+        details = [f"{r.average:.1f} s on average"] if r.average is not None else []
+        if r.best_run > 1: details.append(f"{r.best_run} in a row")
+        record = self.describe_record()
+        if is_record: details.append("\n🏆 New record!" if had_record else "\nThat's your record to beat.")
+        elif record: details.append(f"\nYour record: {record}")
+        self.page_result.set_description(" · ".join(details).replace(" · \n", "\n").strip())
+
+    def on_map(self, *args):
+        self.window = self.get_root()
+        self.window_handler = self.window.connect("notify::is-active", self.update_clock)
+        self.update_clock()
+
+    def on_unmap(self, *args):
+        self.window.disconnect(self.window_handler)
+        self.update_clock()
+
+    def is_in_use(self): return self.get_mapped() and self.get_root().is_active()
+
+    def update_clock(self, *args):
+        """Runs the countdown while a question can be answered, and pauses it otherwise."""
+        is_running = bool(self.round) and self.current_index < len(self.cards) and not self.is_flipped \
+                     and not self.is_editing and self.is_in_use()
+        if is_running:
+            self.round.resume()
+            if not self.clock_tick: self.clock_tick = self.add_tick_callback(self.on_clock_tick)
+        else:
+            if self.round: self.round.pause()
+            if self.clock_tick: self.remove_tick_callback(self.clock_tick); self.clock_tick = 0
+        if self.round: self.show_time()
+
+    def on_clock_tick(self, *args):
+        self.show_time()
+        if self.round.left > 0: return GLib.SOURCE_CONTINUE
+        self.clock_tick = 0
+        self.show_answer()
+        return GLib.SOURCE_REMOVE
+
+    def show_time(self):
+        r, share = self.round, self.round.left / self.round.seconds
+        self.countdown_bar.set_fraction(share)
+        for css_class, is_on in (("low", 0.2 < share <= 0.5), ("critical", share <= 0.2)):
+            if is_on: self.countdown.add_css_class(css_class)
+            else: self.countdown.remove_css_class(css_class)
+        self.lbl_countdown.set_label("Time's up" if r.in_time is False else f"{r.used:.1f} s" if r.in_time
+                                     else f"{math.ceil(r.left)} s" if r.is_running else "Paused")
+
     def on_add_clicked(self, *args): self.finish_pending_rating(); self.show_card_dialog(mode="add")
     
     def on_edit_clicked(self, *args):
@@ -557,6 +740,7 @@ class StudySession(Gtk.Box):
 
     def show_card_dialog(self, mode, card=None):
         self.is_editing = True # <--- LOCK INPUTS IMMEDIATELY
+        self.update_clock()
         title = "Add Card" if mode == "add" else "Edit Card"
         d = Adw.MessageDialog(heading=title, transient_for=self.get_root())
         d.set_modal(True)
@@ -656,13 +840,16 @@ class StudySession(Gtk.Box):
                 if f and b:
                     if mode == "add": db.add_card_to_deck(self.deck_id, f, b, self.temp_img, self.temp_aud, tags, hint_val)
                     else: db.edit_card(card["id"], f, b, self.temp_img, self.temp_aud, tags, card.get("suspended", False), hint_val)
-                    self.sync_cards(); self.refresh_view()
+                    self.sync_cards()
+                    if not self.round: self.refresh_view()
+                    elif mode == "edit": self.fill_card() # Stays on the answer
             
             # --- UNLOCK LOGIC ---
             # We delay unlocking slightly to swallow any "Enter/Space" key release events 
             # that triggered the Save button, preventing them from flipping the card underneath.
             def unlock():
                 self.is_editing = False
+                self.update_clock()
                 return False
             GLib.timeout_add(200, unlock) 
             

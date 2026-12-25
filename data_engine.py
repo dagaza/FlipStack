@@ -464,7 +464,9 @@ def rename_deck(deck_id, new_name):
 
 def delete_deck(deck_id):
     """Deletes the deck and its cards. Its past reviews still count in the activity heatmap."""
-    with _conn: _conn.execute("DELETE FROM decks WHERE id = ?", (deck_id,))
+    with _conn:
+        _conn.execute("DELETE FROM decks WHERE id = ?", (deck_id,))
+        _conn.execute("DELETE FROM app_state WHERE key GLOB ?", (f"time_attack/{deck_id}/*",))
 
 # --- Card Logic ---
 def _new_card(front, back, image=None, audio=None, tags=None, hint=None):
@@ -538,6 +540,32 @@ def _update_streak():
     streak = stats["streak"] + 1 if stats["last_study_date"] == yesterday else 1
     _conn.executemany("INSERT OR REPLACE INTO app_state VALUES (?, ?)",
                       [("streak", streak), ("last_study_date", today.isoformat())])
+
+# --- Time Attack ---
+# In the database instead of the settings, so that records are part of it, and
+# because the main window overwrites the settings with its own copy.
+def _load_state(key):
+    row = _conn.execute("SELECT value FROM app_state WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else None
+
+def _save_state(key, value):
+    with _conn: _conn.execute("INSERT OR REPLACE INTO app_state VALUES (?, ?)", (key, value))
+
+def load_time_limit(): return _load_state("time_attack_seconds") or 10
+def save_time_limit(seconds): _save_state("time_attack_seconds", seconds)
+
+def load_time_attack_record(deck_id, seconds):
+    """Returns {"known": 14, "total": 20, "average": 4.2}, or None."""
+    record = _load_state(f"time_attack/{deck_id}/{seconds}")
+    return json.loads(record) if record else None
+
+def save_time_attack_result(deck_id, seconds, known, total, average):
+    """Keeps the result if it's the best one: most cards known, then the fastest answers. Returns True if so."""
+    old = load_time_attack_record(deck_id, seconds)
+    if not known or not get_deck(deck_id): return False
+    if old and (known, -average) <= (old["known"], -old["average"]): return False
+    _save_state(f"time_attack/{deck_id}/{seconds}", json.dumps({"known": known, "total": total, "average": average}))
+    return True
 
 # --- Backup & Restore ---
 BACKUP_MANIFEST = "flipstack-backup.json"
@@ -918,6 +946,11 @@ def create_tutorial_deck():
         "What is **Reverse Mode**?",
         "Click the **Rotate** icon (circular arrow) in the study header toolbar above to swap the Front and Back of cards temporarily.\n\nGreat for testing your knowledge from both directions.",
         None, None, ["study-modes"], "Rotate Icon")
+
+    add_card_to_deck(deck_id,
+        "What is **Time Attack**?",
+        "Click the **Alarm Clock** icon in the study header toolbar above, and try to know each answer before its time runs out.\n\nIt's only practice: it doesn't change when your cards are due.",
+        None, None, ["study-modes"], "Alarm Clock Icon")
 
     add_card_to_deck(deck_id,
         "How do you **Shuffle** cards?",

@@ -16,6 +16,7 @@ Built with Python and GTK4/LibAdwaita, it offers a clean, native, and fully adap
 **🧠 Smart Study Modes**
 * **Spaced Repetition:** Built on a Leitner-style algorithm that schedules reviews exactly when you need them.
 * **Cram Mode:** Need to study *now*? Review entire decks instantly, ignoring the schedule.
+* **Time Attack:** Race the clock through 20 random cards, and beat your record for each deck. It's only practice, so your schedule stays the same.
 * **Reverse Mode:** Flip the question and answer sides to test your knowledge bidirectionally.
 * **Shuffle:** Randomize card order to prevent pattern matching.
 * **Hints:** Cards support optional hints that remain hidden until you need a nudge.
@@ -124,6 +125,7 @@ or
 * `data_engine.py`: Handles the SQLite database, imports, backups, and the SRS algorithm.
 * `old_library.py`: Reads the JSON files used by earlier versions, to convert old libraries and backups.
 * `study_session.py`: The logic for the flashcard review screen.
+* `time_attack.py`: The countdown and scoring of the time-attack mode.
 * `dashboard_view.py`: The "Home" screen with the heatmap and stats.
 * `performance_view.py`: The "Performance" screen displaying stats for individual decks.
 * `deck_editor.py`: The GUI for adding/editing cards and assets.
