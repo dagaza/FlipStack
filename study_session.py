@@ -52,32 +52,35 @@ class StudySession(Gtk.Box):
     def setup_css(self):
         css_provider = Gtk.CssProvider()
         css_provider.load_from_string("""
-            .btn-green { background: #2ec27e; color: white; }
-            .btn-green:hover { background: #26a269; }
-            .btn-yellow { background: #f5c211; color: black; }
-            .btn-yellow:hover { background: #e5a50a; }
-            .btn-red { background: #ed333b; color: white; }
-            .btn-red:hover { background: #c01c28; }
+            /* RATING BUTTONS: tinted, and filled when pointed at */
+            .rate-btn { min-height: 52px; border-radius: 14px; font-weight: bold; transition: background-color 150ms, color 150ms; }
+            .rate-btn .key { font-size: 11px; font-weight: normal; opacity: 0.65; }
+            .rate-btn.good { color: @success_color; background: alpha(@success_bg_color, 0.16); }
+            .rate-btn.good:hover { color: white; background: #26a269; }
+            .rate-btn.hard { color: @warning_color; background: alpha(@warning_bg_color, 0.20); }
+            .rate-btn.hard:hover { color: rgba(0, 0, 0, 0.8); background: #f5c211; }
+            .rate-btn.miss { color: @error_color; background: alpha(@error_bg_color, 0.14); }
+            .rate-btn.miss:hover { color: white; background: #e01b24; }
             .progress-label { font-size: 12px; color: alpha(currentColor, 0.7); }
             .card-btn-edit { background: transparent; color: alpha(currentColor, 0.5); box-shadow: none; margin-right: 20px;}
             .card-btn-edit:hover { color: currentColor; background: alpha(currentColor, 0.1); }
             .audio-btn-large { padding: 10px; border-radius: 50%; background: alpha(currentColor, 0.1); color: #3584e4; }
             .audio-btn-large:hover { background: alpha(#3584e4, 0.2); }
-            .hint-text { color: #f5c211; font-weight: bold; }
-            
-            /* UPDATED: Frame Style Flash */
-            .flash-success { 
-                border: 6px solid #2ec27e; /* Green */
-                background-color: transparent; 
+            .hint-text { color: mix(#b04fc4, @card_fg_color, 0.3); font-weight: bold; } /* Darker in light mode, lighter in dark mode */
+
+            /* THE CARD. Its edge glows in the color of the rating, or violet once a hint was used.
+               The colors appear quickly, then fade slowly while the next card slides in. */
+            .study-card {
+                background-color: @card_bg_color;
+                border: 2px solid alpha(currentColor, 0.08);
+                border-radius: 22px;
+                box-shadow: 0 0 0 0 transparent, 0 6px 24px alpha(black, 0.08);
+                transition: border-color 500ms ease-out, box-shadow 500ms ease-out;
             }
-            .flash-warning { 
-                border: 6px solid #f5c211; /* Yellow (Hard) */
-                background-color: transparent; 
-            }
-            .flash-error { 
-                border: 6px solid #ed333b; /* Red */
-                background-color: transparent; 
-            }
+            .study-card.hint { border-color: #c061cb; box-shadow: 0 0 0 3px alpha(#c061cb, 0.18), 0 6px 28px alpha(#c061cb, 0.22); transition-duration: 250ms; }
+            .study-card.good { border-color: #2ec27e; box-shadow: 0 0 0 5px alpha(#2ec27e, 0.28), 0 6px 36px alpha(#2ec27e, 0.45); transition-duration: 90ms; }
+            .study-card.hard { border-color: #f5c211; box-shadow: 0 0 0 5px alpha(#f5c211, 0.30), 0 6px 36px alpha(#f5c211, 0.45); transition-duration: 90ms; }
+            .study-card.miss { border-color: #ed333b; box-shadow: 0 0 0 5px alpha(#ed333b, 0.26), 0 6px 36px alpha(#ed333b, 0.45); transition-duration: 90ms; }
         """)
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
@@ -133,10 +136,19 @@ class StudySession(Gtk.Box):
         prog_row.set_end_widget(edit_container)
         self.append(prog_row)
 
-        center = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20); center.set_valign(Gtk.Align.START); center.set_margin_top(10); center.set_halign(Gtk.Align.CENTER); center.set_hexpand(True); center.set_vexpand(True)
-        clamp = Adw.Clamp(maximum_size=700); clamp.set_child(center); self.append(clamp)
-        self.card_stack = Gtk.Stack(); self.card_stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT); self.card_stack.set_size_request(300, 445); center.append(self.card_stack)
-   
+        # --- STAGE: the card, with the buttons below it ---
+        self.card_stack = Gtk.Stack(transition_duration=250, vexpand=True, hhomogeneous=False)
+        self.toast_overlay = Adw.ToastOverlay(child=self.card_stack) # The window's own would cover the rating buttons
+        self.card_frame = Adw.Bin(child=self.toast_overlay) # Stays in place while its content changes
+
+        self.action_stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=150)
+
+        self.stage = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, vexpand=True, margin_top=14, margin_bottom=20)
+        self.stage.append(self.card_frame)
+        self.stage.append(self.action_stack)
+        height_limit = Adw.Clamp(orientation=Gtk.Orientation.VERTICAL, maximum_size=580, tightening_threshold=580, child=self.stage)
+        self.append(Adw.Clamp(maximum_size=680, tightening_threshold=680, vexpand=True, child=height_limit))
+
     def load_cards(self):
         all_cards = db.load_deck(self.deck_id)
         self.total_cards_in_deck = len(all_cards) # <--- NEW: Track total size
@@ -178,83 +190,107 @@ class StudySession(Gtk.Box):
         # 2. Done
         page_done = Adw.StatusPage(icon_name="emblem-ok-symbolic", title="Session Complete!", description="Great job!")
         vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=15); vbox.set_halign(Gtk.Align.CENTER)
-        row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=15); row1.set_halign(Gtk.Align.CENTER)
+        row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10); row1.set_halign(Gtk.Align.CENTER)
         btn_close = Gtk.Button(label="Close Deck"); btn_close.add_css_class("pill"); btn_close.connect("clicked", lambda x: self.nav_callback("close", None)); row1.append(btn_close)
         btn_stats = Gtk.Button(label="Show Performance"); btn_stats.add_css_class("pill"); btn_stats.connect("clicked", lambda x: self.nav_callback("stats", self.session_stats)); row1.append(btn_stats); vbox.append(row1)
         btn_play = Gtk.Button(label="Play Again"); btn_play.add_css_class("suggested-action"); btn_play.add_css_class("pill"); btn_play.set_size_request(200, -1); btn_play.connect("clicked", lambda x: self.restart_session()); vbox.append(btn_play)
         page_done.set_child(vbox); self.card_stack.add_named(page_done, "done")
 
-        # 3. Front (REVERTED TO ORIGINAL LAYOUT)
-        self.box_front = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        self.box_front.set_valign(Gtk.Align.CENTER); self.box_front.set_margin_bottom(10)
-        
-        # Image (Standard Scaling + Lightbox)
-        self.img_front = Gtk.Picture()
-        self.img_front.set_size_request(-1, 150) # Balanced size
-        self.img_front.set_content_fit(Gtk.ContentFit.SCALE_DOWN)
-        self.img_front.set_visible(False)
-        self.img_front.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
-        
-        click_f = Gtk.GestureClick(); click_f.connect("pressed", self.on_image_click)
-        self.img_front.add_controller(click_f)
-        self.box_front.append(self.img_front)
-        
-        self.btn_audio_front = Gtk.Button(icon_name="audio-volume-high-symbolic"); self.btn_audio_front.add_css_class("audio-btn-large"); self.btn_audio_front.set_size_request(60, 60); self.btn_audio_front.set_halign(Gtk.Align.CENTER); self.btn_audio_front.set_visible(False); self.btn_audio_front.connect("clicked", self.on_play_card_audio); self.box_front.append(self.btn_audio_front)
-        
-        scroll_f = Gtk.ScrolledWindow(); scroll_f.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC); scroll_f.set_max_content_height(300); scroll_f.set_propagate_natural_height(True)
-        self.lbl_front = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER, css_classes=["card-text"])
-        self.lbl_front.set_wrap_mode(Pango.WrapMode.WORD_CHAR); scroll_f.set_child(self.lbl_front); self.box_front.append(scroll_f)
-        
-        self.box_hint = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5); self.btn_hint = Gtk.Button(label="💡 Hint", css_classes=["pill", "flat"]); self.btn_hint.connect("clicked", self.on_hint_clicked); self.lbl_hint = Gtk.Label(css_classes=["hint-text"], wrap=True, justify=Gtk.Justification.CENTER); self.box_hint.append(self.btn_hint); self.box_hint.append(self.lbl_hint); self.box_front.append(self.box_hint)
-        self.btn_flip = Gtk.Button(label="Show Answer (Space)"); self.btn_flip.add_css_class("pill"); self.btn_flip.add_css_class("suggested-action"); self.btn_flip.set_halign(Gtk.Align.CENTER); self.btn_flip.set_size_request(200, 50); self.btn_flip.connect("clicked", self.flip_card); self.box_front.append(self.btn_flip)
-        self.lbl_tags = Gtk.Label(css_classes=["dim-label", "caption"], margin_top=5); self.box_front.append(self.lbl_tags)
-        self.card_stack.add_named(self.box_front, "front")
+        # 3. Front
+        def label(*css_classes):
+            return Gtk.Label(wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, justify=Gtk.Justification.CENTER, css_classes=css_classes)
 
-        # 4. Back (REVERTED TO ORIGINAL LAYOUT)
-        self.content_back = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        self.content_back.set_valign(Gtk.Align.CENTER); self.content_back.set_margin_bottom(30)
-        
-        self.img_back = Gtk.Picture(); self.img_back.set_size_request(-1, 60)
-        self.img_back.set_content_fit(Gtk.ContentFit.SCALE_DOWN); self.img_back.set_visible(False)
-        self.img_back.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
-        
-        click_b = Gtk.GestureClick(); click_b.connect("pressed", self.on_image_click)
-        self.img_back.add_controller(click_b)
-        self.content_back.append(self.img_back)
-        
-        self.btn_audio_back = Gtk.Button(icon_name="audio-volume-high-symbolic"); self.btn_audio_back.add_css_class("audio-btn-large"); self.btn_audio_back.set_size_request(60, 60); self.btn_audio_back.set_halign(Gtk.Align.CENTER); self.btn_audio_back.set_visible(False); self.btn_audio_back.connect("clicked", self.on_play_card_audio)
-        self.content_back.append(self.btn_audio_back)
-        
-        self.text_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        scroll_b_ctx = Gtk.ScrolledWindow(); scroll_b_ctx.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC); scroll_b_ctx.set_max_content_height(100)
-        self.lbl_back_ctx = Gtk.Label(css_classes=["heading"], opacity=0.6, wrap=True); scroll_b_ctx.set_child(self.lbl_back_ctx)
-        self.text_container.append(scroll_b_ctx)
-        self.text_container.append(Gtk.Separator())
-        scroll_b = Gtk.ScrolledWindow(); scroll_b.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC); scroll_b.set_max_content_height(300); scroll_b.set_propagate_natural_height(True); 
-        self.lbl_back = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER, css_classes=["card-text"])
-        self.lbl_back.set_wrap_mode(Pango.WrapMode.WORD_CHAR); scroll_b.set_child(self.lbl_back)
-        self.text_container.append(scroll_b)
-        
-        self.flash_overlay = Gtk.Overlay()
-        self.flash_overlay.set_child(self.text_container)
-        self.flash_box = Gtk.Box(); self.flash_box.set_halign(Gtk.Align.FILL); self.flash_box.set_valign(Gtk.Align.FILL); self.flash_box.set_opacity(0); self.flash_box.set_can_target(False)
-        self.flash_overlay.add_overlay(self.flash_box)
-        self.content_back.append(self.flash_overlay)
-        
-        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        btn_box.set_homogeneous(True); btn_box.set_halign(Gtk.Align.FILL); btn_box.set_margin_start(10); btn_box.set_margin_end(10)
-        self.btn_good = Gtk.Button(label="Good"); self.btn_good.add_css_class("btn-green"); self.btn_good.set_size_request(-1, 55); self.btn_good.connect("clicked", lambda b: self.rate_card(3))
-        btn_hard = Gtk.Button(label="Hard"); btn_hard.add_css_class("btn-yellow"); btn_hard.set_size_request(-1, 55); btn_hard.connect("clicked", lambda b: self.rate_card(2))
-        btn_miss = Gtk.Button(label="Miss"); btn_miss.add_css_class("btn-red"); btn_miss.set_size_request(-1, 55); btn_miss.connect("clicked", lambda b: self.rate_card(1))
-        btn_box.append(self.btn_good); btn_box.append(btn_hard); btn_box.append(btn_miss); 
-        self.content_back.append(btn_box)
-        self.card_stack.add_named(self.content_back, "back")
-    
+        def page(name):
+            """A side of the card. It scrolls if the content is too long for the card."""
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16, valign=Gtk.Align.CENTER,
+                          margin_top=24, margin_bottom=24, margin_start=24, margin_end=24)
+            scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, child=box)
+            self.card_stack.add_named(scroll, name)
+            return box, scroll
+
+        def picture():
+            img = Gtk.Picture(content_fit=Gtk.ContentFit.SCALE_DOWN, visible=False)
+            img.set_size_request(-1, 150)
+            img.set_cursor(Gdk.Cursor.new_from_name("pointer", None))
+            click = Gtk.GestureClick(); click.connect("pressed", self.on_image_click)
+            img.add_controller(click)
+            return img
+
+        def audio_button():
+            btn = Gtk.Button(icon_name="audio-volume-high-symbolic", tooltip_text="Play Audio", css_classes=["audio-btn-large"],
+                             halign=Gtk.Align.CENTER, visible=False)
+            btn.set_size_request(60, 60)
+            btn.connect("clicked", self.on_play_card_audio)
+            return btn
+
+        box_front, self.scroll_front = page("front")
+        self.img_front, self.btn_audio_front, self.lbl_front = picture(), audio_button(), label("card-text")
+        self.btn_hint = Gtk.Button(label="💡 Hint", css_classes=["pill", "flat"], halign=Gtk.Align.CENTER)
+        self.btn_hint.connect("clicked", self.on_hint_clicked)
+        self.lbl_hint = label("hint-text")
+        self.lbl_hint.set_size_request(-1, 42) # As high as the button it replaces, so the question doesn't move
+        self.lbl_tags = label("dim-label", "caption")
+        for widget in (self.img_front, self.btn_audio_front, self.lbl_front, self.btn_hint, self.lbl_hint, self.lbl_tags):
+            box_front.append(widget)
+
+        # 4. Back
+        box_back, self.scroll_back = page("back")
+        self.img_back, self.btn_audio_back = picture(), audio_button()
+        self.lbl_back_ctx, self.lbl_back = label("dim-label"), label("card-text")
+        divider = Gtk.Separator(halign=Gtk.Align.CENTER)
+        divider.set_size_request(120, -1)
+        for widget in (self.img_back, self.btn_audio_back, self.lbl_back_ctx, divider, self.lbl_back):
+            box_back.append(widget)
+
+        # 5. Buttons below the card
+        self.btn_flip = Gtk.Button(label="Show Answer (Space)", css_classes=["pill", "suggested-action"], halign=Gtk.Align.CENTER)
+        self.btn_flip.set_size_request(220, 52)
+        self.btn_flip.connect("clicked", self.flip_card)
+        self.action_stack.add_named(self.btn_flip, "flip")
+
+        def rate_button(name, key, rating):
+            content = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER)
+            content.append(Gtk.Label(label=name))
+            content.append(Gtk.Label(label=key, css_classes=["key"]))
+            btn = Gtk.Button(child=content, css_classes=["flat", "rate-btn", name.lower()])
+            btn.update_property([Gtk.AccessibleProperty.LABEL], [name])
+            btn.connect("clicked", lambda b: self.rate_card(rating))
+            btn_box.append(btn)
+            return btn
+        btn_box = Gtk.Box(spacing=12, homogeneous=True)
+        self.btn_good = rate_button("Good", "1", 3)
+        rate_button("Hard", "2", 2)
+        rate_button("Miss", "3", 1)
+        self.action_stack.add_named(btn_box, "rate")
+
+    def show_page(self, name):
+        """Shows a side of the card, or one of the messages (which aren't on a card)."""
+        is_card = name in ("front", "back")
+        # The answer fades in on the same card. A new card slides in.
+        self.card_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE if name == "back" else Gtk.StackTransitionType.SLIDE_LEFT)
+        if is_card: self.card_frame.add_css_class("study-card")
+        else: self.card_frame.remove_css_class("study-card")
+        margin = 16 if is_card else 0 # The messages need the full width on phones
+        self.stage.set_margin_start(margin); self.stage.set_margin_end(margin)
+        self.action_stack.set_visible(is_card)
+        if is_card: self.action_stack.set_visible_child_name("rate" if name == "back" else "flip")
+        self.card_stack.set_visible_child_name(name)
+
+    def show_message(self, text):
+        self.toast_overlay.add_toast(Adw.Toast.new(text))
+
+    def set_edge(self, color):
+        """Makes the card's edge glow: "good", "hard", "miss", "hint", or None."""
+        for css_class in ("good", "hard", "miss", "hint"):
+            if css_class == color: self.card_frame.add_css_class(css_class)
+            else: self.card_frame.remove_css_class(css_class)
+
     def refresh_view(self):
         # Reset input lock so user can interact with the new card
         self.input_locked = False 
         
         self.hint_used = False
+        self.set_edge(None)
         total = len(self.cards)
         
         # Update progress bar logic...
@@ -264,15 +300,15 @@ class StudySession(Gtk.Box):
         self.btn_card_edit.set_visible(self.cards and self.current_index < len(self.cards))
         
         if self.total_cards_in_deck == 0: 
-            self.card_stack.set_visible_child_name("void")
+            self.show_page("void")
             self.lbl_progress.set_label("0 / 0")
             return
 
-        if not self.cards: self.card_stack.set_visible_child_name("empty"); return
+        if not self.cards: self.show_page("empty"); return
 
         # --- FIX: DOUBLE AUDIO PREVENTION ---
         if self.current_index >= len(self.cards): 
-            self.card_stack.set_visible_child_name("done")
+            self.show_page("done")
             self.lbl_progress.set_label(f"{total} / {total}")
             
             # Only play sound if NOT already finished
@@ -307,23 +343,29 @@ class StudySession(Gtk.Box):
         audio_visible = False
         if card.get("audio") and db.get_asset_path(card["audio"]): audio_visible = True
         self.btn_audio_front.set_visible(audio_visible); self.btn_audio_back.set_visible(audio_visible)
-        self.card_stack.set_visible_child_name("front"); self.is_flipped = False
+        for scroll in (self.scroll_front, self.scroll_back): scroll.get_vadjustment().set_value(0)
+        self.show_page("front"); self.is_flipped = False
         if self.get_mapped(): self.focus_card() # Don't steal focus if another screen is open
 
     def focus_card(self):
         """Makes the study shortcuts (Space, 1, 2, 3) work without clicking the card first."""
         if self.card_stack.get_visible_child_name() == "front": self.btn_flip.grab_focus()
 
-    def on_hint_clicked(self, btn): self.hint_used = True; self.btn_hint.set_visible(False); self.lbl_hint.set_visible(True)
+    def on_hint_clicked(self, btn):
+        self.hint_used = True
+        self.btn_hint.set_visible(False); self.lbl_hint.set_visible(True)
+        self.set_edge("hint") # Until it's rated
+        self.focus_card() # The focused button is gone
     
     def flip_card(self, *args):
         # Prevent flipping if already locked (though unlikely here)
         if self.input_locked or self.is_editing: return # <--- ADD check here
 
         self.play_sound("flip")
-        self.card_stack.set_visible_child_name("back")
+        self.show_page("back")
         self.is_flipped = True
-        
+        self.scroll_back.grab_focus() # Otherwise "Good" gets the focus, and pressing Space again would rate the card
+
         # Disable "Good" if hint used
         if self.hint_used: 
             self.btn_good.set_sensitive(False)
@@ -367,8 +409,7 @@ class StudySession(Gtk.Box):
                     self.rate_card(3)
                 else: 
                     # Feedback if they try to mark Good after using a hint
-                    toast = Adw.Toast.new("Cannot swipe 'Good' when Hint is used.")
-                    self.get_root().get_content().add_toast(toast)
+                    self.show_message("Cannot swipe 'Good' when Hint is used.")
             elif vel_x < 0: # Swipe Left -> Miss
                 self.rate_card(1)
 
@@ -379,17 +420,10 @@ class StudySession(Gtk.Box):
         # 2. LOCK IMMEDIATELY to prevent accidental swipes (e.g. "Good" click + micro-swipe up)
         self.input_locked = True 
         
-        color_class = ""
-        if rating == 3: color_class = "flash-success"
-        elif rating == 2: color_class = "flash-warning"
-        elif rating == 1: color_class = "flash-error"
-        
-        self.flash_box.set_css_classes([color_class])
-        self.flash_box.set_opacity(1.0) 
-        
+        self.set_edge({3: "good", 2: "hard", 1: "miss"}[rating])
+
         def fade_out():
             self.pending_rating = None # This timer is already ending
-            self.flash_box.set_opacity(0)
             self._finalize_rating(rating)
             return False
 
@@ -404,7 +438,6 @@ class StudySession(Gtk.Box):
         rating, timer = self.pending_rating
         self.pending_rating = None
         GLib.source_remove(timer)
-        self.flash_box.set_opacity(0)
         self._finalize_rating(rating)
 
     def _finalize_rating(self, rating):
@@ -418,8 +451,8 @@ class StudySession(Gtk.Box):
         
         if not self.is_cram_mode: 
             is_leech = db.update_card_progress(self.cards[self.current_index]["id"], rating, self.session_id, self.hint_used)
-            if is_leech and self.get_root():
-                self.get_root().get_content().add_toast(Adw.Toast.new("Card suspended after 8 misses in a row. You can unsuspend it in Edit Deck."))
+            if is_leech:
+                self.show_message("Card suspended after 8 misses in a row. You can unsuspend it in Edit Deck.")
             
             if self.nav_callback: self.nav_callback("progress", None)
 
@@ -488,7 +521,7 @@ class StudySession(Gtk.Box):
     def on_shuffle_clicked(self, btn):
         self.finish_pending_rating()
         if not self.cards: return
-        rem = self.cards[self.current_index:]; done = self.cards[:self.current_index]; random.shuffle(rem); self.cards = done + rem; self.refresh_view(); toast = Adw.Toast.new("Cards Shuffled"); self.get_root().get_content().add_toast(toast)
+        rem = self.cards[self.current_index:]; done = self.cards[:self.current_index]; random.shuffle(rem); self.cards = done + rem; self.refresh_view(); self.show_message("Cards Shuffled")
     
     def on_key_pressed(self, controller, keyval, keycode, state):
         if self.input_locked or self.is_editing: return # <--- ADD check here
@@ -497,13 +530,17 @@ class StudySession(Gtk.Box):
             self.flip_card()
             return True
             
+        if keyval in (Gdk.KEY_Up, Gdk.KEY_Down): # For text that is too long for the card
+            scroll = self.scroll_back if self.is_flipped else self.scroll_front
+            scroll.emit("scroll-child", Gtk.ScrollType.STEP_UP if keyval == Gdk.KEY_Up else Gtk.ScrollType.STEP_DOWN, False)
+            return True
+
         if self.is_flipped:
             if keyval == Gdk.KEY_1:
                 # FIX: Check if hint was used before allowing "Good"
                 if self.hint_used:
                     # Optional: Visual feedback that it's disabled
-                    toast = Adw.Toast.new("Cannot score 'Good' when Hint is used.")
-                    self.get_root().get_content().add_toast(toast)
+                    self.show_message("Cannot score 'Good' when Hint is used.")
                     return True
                 self.rate_card(3)
                 return True
@@ -643,7 +680,7 @@ class StudySession(Gtk.Box):
                     res = f.open_finish(r)
                     if res: 
                         path = res.get_path()
-                        if type_hint == "audio" and os.path.getsize(path) > 10 * 1024 * 1024: toast = Adw.Toast.new("File too large! Max 10MB."); self.get_root().get_content().add_toast(toast); return
+                        if type_hint == "audio" and os.path.getsize(path) > 10 * 1024 * 1024: self.show_message("File too large! Max 10MB."); return
                         callback(path)
                 except: pass
             d.open(self.get_root(), None, on_o)

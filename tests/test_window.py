@@ -406,7 +406,7 @@ class WindowTest(DataTest):
 
     def test_eighth_miss_suspends_and_says_so(self):
         session = self.study({"miss_streak": 7}, {})
-        with mock.patch.object(self.win.toast_overlay, "add_toast") as add_toast:
+        with mock.patch.object(session.toast_overlay, "add_toast") as add_toast:
             session._finalize_rating(1)
         self.assertIn("suspended", add_toast.call_args[0][0].get_title())
         self.assertTrue(db.load_deck(session.deck_id)[0]["suspended"])
@@ -426,6 +426,40 @@ class WindowTest(DataTest):
                 self.assertEqual(missed, ["q0"])
                 self.assertEqual(len(db.get_deck_history(session.deck_id)), 1)
                 db.delete_deck(session.deck_id)
+
+    def edge(self, session):
+        return [c for c in session.card_frame.get_css_classes() if c in ("good", "hard", "miss", "hint")]
+
+    def test_edge_shows_the_rating(self):
+        session = self.study({}, {}, {}, {"hint": "h"})
+        for rating, color in ((3, "good"), (2, "hard"), (1, "miss")):
+            self.assertEqual(self.edge(session), [])
+            session.flip_card()
+            self.rate(session, rating)
+            self.assertEqual(self.edge(session), [color])
+            session.finish_pending_rating()
+        session.on_hint_clicked(None)
+        self.assertEqual(self.edge(session), ["hint"])
+        session.flip_card()
+        self.assertEqual(self.edge(session), ["hint"])
+        self.assertFalse(session.btn_good.get_sensitive())
+        self.rate(session, 2)
+        self.assertEqual(self.edge(session), ["hard"])
+        session.finish_pending_rating()
+        self.assertEqual(self.edge(session), [])
+        self.assertEqual(session.card_stack.get_visible_child_name(), "done")
+
+    def test_buttons_match_the_side_of_the_card(self):
+        session = self.study({}, {})
+        for _ in range(2):
+            self.assertEqual(session.action_stack.get_visible_child_name(), "flip")
+            self.assertTrue(session.card_frame.has_css_class("study-card"))
+            session.flip_card()
+            self.assertEqual(session.action_stack.get_visible_child_name(), "rate")
+            self.rate(session, 3)
+            session.finish_pending_rating()
+        self.assertFalse(session.action_stack.get_visible())
+        self.assertFalse(session.card_frame.has_css_class("study-card"))
 
     def test_rating_is_saved_after_the_flash(self):
         session = self.study({}, {})
