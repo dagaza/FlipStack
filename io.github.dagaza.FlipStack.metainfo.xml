@@ -79,6 +79,7 @@
         <p>Safer storage, faster screens and many fixes.</p>
         <ul>
           <li>Decks, cards and history are now kept in a database. Existing libraries are converted automatically, and the original files are kept.</li>
+          <li>New look for studying: the whole card glows in the color of your rating, or violet after using a hint</li>
           <li>The deck editor and search open much faster with large decks</li>
           <li>Click a tag in the search results to see all of its cards</li>
           <li>Fixed the AppImage, which couldn't start</li>
