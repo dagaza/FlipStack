@@ -1,12 +1,54 @@
 import gi
 import data_engine as db
 import os
-import html
 import re
 
 gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
-from gi.repository import Gtk, Adw, Gdk, Gio, GObject, GLib
+from gi.repository import Gtk, Adw, Gdk, Gio, GObject, GLib, Pango
+
+class CardItem(GObject.Object):
+    """Wraps a card, because list models can only hold GObjects."""
+    def __init__(self, card):
+        super().__init__()
+        self.card = card
+
+class CardRow(Gtk.Box):
+    """One row of the editor's list. Rows are reused for other cards while scrolling."""
+    def __init__(self, on_edit, on_delete):
+        super().__init__(spacing=6, css_classes=["card-row"])
+        self.card = None
+
+        self.icon_image = Gtk.Image(icon_name="image-x-generic-symbolic", tooltip_text="Has an image")
+        self.icon_audio = Gtk.Image(icon_name="audio-x-generic-symbolic", tooltip_text="Has audio")
+        self.icon_leech = Gtk.Label(label="⚠️", tooltip_text="Leech (Suspended)")
+        for icon in (self.icon_image, self.icon_audio, self.icon_leech): self.append(icon)
+
+        texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3, hexpand=True, valign=Gtk.Align.CENTER)
+        def label(*css_classes):
+            lbl = Gtk.Label(xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, lines=2,
+                            ellipsize=Pango.EllipsizeMode.END, css_classes=css_classes)
+            texts.append(lbl)
+            return lbl
+        self.lbl_front, self.lbl_back = label(), label("caption", "dim-label")
+        self.append(texts)
+
+        def button(icon_name, tooltip, callback, *css_classes):
+            btn = Gtk.Button(icon_name=icon_name, tooltip_text=tooltip, valign=Gtk.Align.CENTER, css_classes=["flat", *css_classes])
+            btn.connect("clicked", lambda b: callback(self.card))
+            self.append(btn)
+        button("document-edit-symbolic", "Edit", on_edit)
+        button("user-trash-symbolic", "Delete", on_delete, "red-icon")
+
+    def show_card(self, card, highlight):
+        self.card = card
+        self.lbl_front.set_text(card["front"])
+        self.lbl_back.set_text(card["back"])
+        self.icon_image.set_visible(bool(card["image"]))
+        self.icon_audio.set_visible(bool(card["audio"]))
+        self.icon_leech.set_visible(card["suspended"])
+        if highlight: self.add_css_class("flash-row") # Defined in main.py
+        else: self.remove_css_class("flash-row")
 
 class DeckEditor(Gtk.Box):
     def __init__(self, deck_id, back_callback=None, highlight_card_id=None):
@@ -60,17 +102,55 @@ class DeckEditor(Gtk.Box):
         self.scroll.set_hexpand(True); self.scroll.set_vexpand(True)
         self.append(self.scroll)
         
-        self.clamp = Adw.Clamp(maximum_size=800)
-        self.clamp.set_margin_top(12); self.clamp.set_margin_bottom(12)
-        self.clamp.set_margin_start(12); self.clamp.set_margin_end(12)
-        self.scroll.set_child(self.clamp)
-        
-        self.list_box = Gtk.ListBox()
-        self.list_box.add_css_class("boxed-list")
-        self.list_box.set_selection_mode(Gtk.SelectionMode.NONE)
-        self.clamp.set_child(self.list_box)
+        # A ListView only builds the rows that are visible, so big decks open quickly
+        self.cards = Gio.ListStore(item_type=CardItem)
+        factory = Gtk.SignalListItemFactory()
+        factory.connect("setup", self.on_row_setup)
+        factory.connect("bind", self.on_row_bind)
+        self.list_view = Gtk.ListView(model=Gtk.NoSelection(model=self.cards), factory=factory, css_classes=["card-list"])
+        self.clamp = Adw.ClampScrollable(maximum_size=800, child=self.list_view, margin_start=12, margin_end=12)
+
+        self.no_cards = Adw.StatusPage(icon_name="folder-open-symbolic", title="No Cards", description="Click '+' to add a card.")
         
         self.refresh_list()
+        if highlight_card_id: self.scroll_to_card(highlight_card_id)
+
+    def on_row_setup(self, factory, item):
+        item.set_activatable(False)
+        item.set_child(CardRow(lambda card: self.show_card_dialog("edit", card), self.confirm_delete))
+
+    def on_row_bind(self, factory, item):
+        row = item.get_child()
+        row.list_item = item
+        self.show_row(row)
+
+    def show_row(self, row):
+        if not row.list_item.get_item(): return # Not in use at the moment
+        card, position = row.list_item.get_item().card, row.list_item.get_position()
+        row.show_card(card, highlight=card["id"] == self.highlight_card_id)
+        for css_class, applies in (("first", position == 0), ("last", position == len(self.cards) - 1)):
+            if applies: row.add_css_class(css_class)
+            else: row.remove_css_class(css_class)
+
+    def position_of(self, card_id):
+        return next((i for i, item in enumerate(self.cards) if item.card["id"] == card_id), None)
+
+    def scroll_to_card(self, card_id):
+        position = self.position_of(card_id)
+        if position is None: return
+
+        def scroll():
+            self.list_view.scroll_to(position, Gtk.ListScrollFlags.FOCUS, None)
+            self.list_view.grab_focus()
+            # Then a few cards further, so the card isn't at the very edge
+            self.list_view.scroll_to(min(position + 3, len(self.cards) - 1), Gtk.ListScrollFlags.NONE, None)
+            return False
+        def stop_highlighting(): # Or it would flash again when scrolled back into view
+            self.highlight_card_id = None
+            return False
+        # We use a small timeout to let the UI layout settle before scrolling/focusing
+        GLib.timeout_add(100, scroll)
+        GLib.timeout_add(2500, stop_highlighting)
 
     def toggle_sort(self, btn):
         # Toggle 0 <-> 1
@@ -100,7 +180,6 @@ class DeckEditor(Gtk.Box):
         return clean
 
     def refresh_list(self):
-        while child := self.list_box.get_first_child(): self.list_box.remove(child)
         cards = db.load_deck(self.deck_id)
 
        # --- 2-STATE SORTING ---
@@ -110,67 +189,34 @@ class DeckEditor(Gtk.Box):
             cards.sort(key=self.get_clean_text, reverse=True)
         # -----------------------
         
-        if not cards:
-            status = Adw.StatusPage(icon_name="folder-open-symbolic", title="No Cards", description="Click '+' to add a card.")
-            status.set_vexpand(True)
-            self.list_box.append(status)
-            return
+        # Keep the items at the start and end that are the same cards as before. Replacing
+        # everything, or just the focused row, would make the list jump to the top.
+        old = [item.card["id"] for item in self.cards]
+        new = [card["id"] for card in cards]
+        start = 0
+        while start < min(len(old), len(new)) and old[start] == new[start]: start += 1
+        end = 0
+        while end < min(len(old), len(new)) - start and old[-1 - end] == new[-1 - end]: end += 1
+        self.cards.splice(start, len(old) - start - end, [CardItem(c) for c in cards[start:len(cards) - end]])
+        for item, card in zip(self.cards, cards): item.card = card
 
-        target_row = None # <--- Tracker
-        
-        for card in cards:
-            f_raw = card.get("front", "???")
-            b_raw = card.get("back", "???")
-            f_txt = html.escape(f_raw)
-            b_txt = html.escape(b_raw)
-            
-            row = Adw.ActionRow(title=f_txt, subtitle=b_txt)
-            row.set_title_lines(2)
-            row.set_subtitle_lines(2)
+        # Rows that were already visible may show old text, or may no longer be the first or last
+        list_row = self.list_view.get_first_child()
+        while list_row:
+            if list_row.get_first_child(): self.show_row(list_row.get_first_child())
+            list_row = list_row.get_next_sibling()
 
-            # --- HIGHLIGHT LOGIC ---
-            if self.highlight_card_id and card.get("id") == self.highlight_card_id:
-                row.add_css_class("flash-row") # We will define this CSS in main.py
-                target_row = row
-            # -----------------------
-            
-            icon_box = Gtk.Box(spacing=5)
-            if card.get("image"): icon_box.append(Gtk.Image.new_from_icon_name("image-x-generic-symbolic"))
-            if card.get("audio"): icon_box.append(Gtk.Image.new_from_icon_name("audio-x-generic-symbolic"))
-            if card.get("suspended"): 
-                lbl = Gtk.Label(label="⚠️"); lbl.set_tooltip_text("Leech (Suspended)")
-                icon_box.append(lbl)
-            
-            if icon_box.get_first_child(): row.add_prefix(icon_box)
-
-            # Edit Button triggers the Unified Dialog
-            btn_edit = Gtk.Button(icon_name="document-edit-symbolic")
-            btn_edit.add_css_class("flat")
-            btn_edit.set_tooltip_text("Edit")
-            btn_edit.connect("clicked", lambda b, c=card: self.show_card_dialog("edit", c))
-            row.add_suffix(btn_edit)
-            
-            btn_del = Gtk.Button(icon_name="user-trash-symbolic")
-            btn_del.add_css_class("flat"); btn_del.add_css_class("destructive-action")
-            btn_del.set_tooltip_text("Delete")
-            btn_del.connect("clicked", lambda b, c=card: self.confirm_delete(c))
-            row.add_suffix(btn_del)
-            
-            self.list_box.append(row)
-        
-        # --- SCROLL LOGIC ---
-        if target_row:
-            # We use a small timeout to let the UI layout settle before scrolling/focusing
-            def scroll_to_target():
-                target_row.grab_focus() 
-                return False
-            GLib.timeout_add(100, scroll_to_target)
-            
-            # Clear the ID so it doesn't flash again on next refresh
-            self.highlight_card_id = None
+        self.scroll.set_child(self.clamp if cards else self.no_cards)
 
     def on_delete_clicked(self, card_id):
-        if card_id: db.delete_card(card_id); self.refresh_list()
+        position = self.position_of(card_id)
+        if position is not None and len(self.cards) > 1:
+            # Focus the next card first. If the focused row disappears, the list jumps to the top.
+            neighbour = position + 1 if position + 1 < len(self.cards) else position - 1
+            self.list_view.scroll_to(neighbour, Gtk.ListScrollFlags.FOCUS, None)
+            self.list_view.grab_focus()
+        db.delete_card(card_id)
+        self.refresh_list()
 
     # FIX: Unified Dialog for ADD and EDIT with Media Support
     def show_card_dialog(self, mode, card=None):
@@ -291,7 +337,10 @@ class DeckEditor(Gtk.Box):
                     else:
                         is_suspended = not self.unsuspend_flag and card.get("suspended", False)
                         db.edit_card(card["id"], new_f, new_b, self.temp_img, self.temp_aud, tags, is_suspended, hint_val)
+                    old_position = self.position_of(card["id"]) if card else None
                     self.refresh_list()
+                    if card and self.position_of(card["id"]) != old_position:
+                        self.scroll_to_card(card["id"]) # Its new text moved it in the A-Z order
         
         dialog.connect("response", on_response); dialog.present()
 

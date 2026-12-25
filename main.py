@@ -375,6 +375,13 @@ class FlipStackWindow(Adw.ApplicationWindow):
             .hm-3 { background-color: #26a269; opacity: 0.8; }
             .hm-4 { background-color: #26a269; opacity: 1.0; }
 
+            /* CARD LIST (Deck Editor). Looks like .boxed-list, which only works for ListBox */
+            .card-list { background: transparent; }
+            .card-list > row { padding: 0; }
+            .card-row { padding: 9px 8px 9px 14px; background-color: @card_bg_color; border-bottom: 1px solid @card_shade_color; }
+            .card-row.first { margin-top: 12px; border-top-left-radius: 12px; border-top-right-radius: 12px; }
+            .card-row.last { margin-bottom: 12px; border-bottom-left-radius: 12px; border-bottom-right-radius: 12px; border-bottom: none; }
+
             @keyframes flash_anim {
               0% { background-color: transparent; }
               50% { background-color: alpha(@theme_selected_bg_color, 0.4); }
@@ -470,10 +477,8 @@ class FlipStackWindow(Adw.ApplicationWindow):
     # --- NAVIGATION & ACTIONS ---
 
     def on_dashboard_clicked(self, btn):
-        self.content_stack.set_visible_child_name("dashboard")
-        self.content_page.set_title("Dashboard")
+        self.show_dashboard_silently()
         self.deck_list.select_row(None)
-        if hasattr(self.dash_view, 'refresh'): self.dash_view.refresh()
         self.split_view.set_show_content(True)
 
     def on_deck_selected(self, lb, row): 
@@ -483,24 +488,57 @@ class FlipStackWindow(Adw.ApplicationWindow):
             self.split_view.set_show_content(True)
 
     def open_study_session(self, deck_id):
-        n = f"study_{deck_id}"
-        if e := self.content_stack.get_child_by_name(n): self.content_stack.remove(e)
         session = study_session.StudySession(deck_id, self.handle_session_nav)
-        self.content_stack.add_named(session, n)
-        self.content_stack.set_visible_child_name(n)
+        self.show_deck_screen(f"study_{deck_id}", session, db.get_deck(deck_id)["name"])
         session.focus_card() # Otherwise the keyboard still controls the sidebar
-        self.content_page.set_title(db.get_deck(deck_id)["name"])
+
+    def show_deck_screen(self, name, screen, title):
+        """
+        Shows a study/edit/stats screen and closes the previous ones. Nothing goes
+        back to those (they're always built again), so they'd only use memory.
+        """
+        previous = self.deck_screens()
+        same = self.content_stack.get_child_by_name(name)
+        if same: self.content_stack.remove(same)
+        self.content_stack.add_named(screen, name)
+        self.content_stack.set_visible_child_name(name)
+        self.content_page.set_title(title)
+        for child in previous:
+            if child != same: self.content_stack.remove(child)
+        self.update_progress_bars()
+
+    def show_main_screen(self, name, title):
+        """Shows the dashboard or the search results, and closes any study/edit/stats screens."""
+        self.content_stack.set_visible_child_name(name)
+        self.content_page.set_title(title)
+        self.discard_deck_views()
+        self.update_progress_bars()
+
+    def deck_screens(self, deck_id=None):
+        """The open study/edit/stats screens of a deck, or of all decks."""
+        prefixes = ("study_", "edit_", "stats_")
+        names = tuple(f"{p}{deck_id}" for p in prefixes)
+        return [page.get_child() for page in list(self.content_stack.get_pages())
+                if (page.get_name() in names if deck_id else (page.get_name() or "").startswith(prefixes))]
+
+    def update_progress_bars(self):
+        """Updates the sidebar without rebuilding it, which would lose the scroll position."""
+        mastery = {deck["id"]: deck["mastery"] for deck in db.get_decks()}
+        for deck_id, bar in self.progress_bars.items():
+            value = mastery.get(deck_id, 0)
+            bar.set_value(value)
+            bar.set_visible(value > 0)
+            if value == 1.0: bar.add_css_class("accent")
+            else: bar.remove_css_class("accent")
 
     def handle_session_nav(self, action, data):
         if action == "close": self.on_dashboard_clicked(None)
         elif action == "stats":
             view = self.content_stack.get_visible_child()
             deck_id = view.deck_id
-            n = f"stats_{deck_id}"
-            if e := self.content_stack.get_child_by_name(n): self.content_stack.remove(e)
-            self.content_stack.add_named(performance_view.PerformanceView(deck_id, data, self.go_back_to_dashboard), n)
-            self.content_stack.set_visible_child_name(n)
-            self.content_page.set_title("Stats: " + db.get_deck(deck_id)["name"])
+            self.show_deck_screen(f"stats_{deck_id}", performance_view.PerformanceView(deck_id, data, self.go_back_to_dashboard),
+                                  "Stats: " + db.get_deck(deck_id)["name"])
+        elif action == "progress": self.update_progress_bars()
 
     def go_back_to_dashboard(self):
         self.on_dashboard_clicked(None)
@@ -508,6 +546,7 @@ class FlipStackWindow(Adw.ApplicationWindow):
     # --- SIDEBAR REFRESH ---
     def refresh_sidebar(self, search_query=""):
         while child := self.deck_list.get_first_child(): self.deck_list.remove(child)
+        self.progress_bars = {} # {deck ID: LevelBar}
         
         all_decks = db.get_decks()
         cats = db.get_categories()
@@ -593,13 +632,11 @@ class FlipStackWindow(Adw.ApplicationWindow):
                 # ... (Label logic) ...
                 vbox.append(lbl)
                 
-                mastery = deck["mastery"]
-                if mastery > 0:
-                    bar = Gtk.LevelBar(min_value=0, max_value=1.0, value=mastery)
-                    bar.set_size_request(140, 2) # Keep the bar small/fixed if you like
-                    bar.set_halign(Gtk.Align.START) 
-                    if mastery == 1.0: bar.add_css_class("accent")
-                    vbox.append(bar)
+                bar = Gtk.LevelBar(min_value=0, max_value=1.0)
+                bar.set_size_request(140, 2) # Keep the bar small/fixed if you like
+                bar.set_halign(Gtk.Align.START)
+                vbox.append(bar)
+                self.progress_bars[deck_id] = bar
                 
                 box.append(vbox)
                 
@@ -641,6 +678,8 @@ class FlipStackWindow(Adw.ApplicationWindow):
                 row.set_child(box)
                 self.deck_list.append(row)
 
+        self.update_progress_bars()
+
         for message in db.take_notices():
             # Stays until it's closed, so it can't be missed
             self.toast_overlay.add_toast(Adw.Toast(title=GLib.markup_escape_text(message), timeout=0))
@@ -648,34 +687,33 @@ class FlipStackWindow(Adw.ApplicationWindow):
     def show_dashboard_silently(self):
         # Unlike on_dashboard_clicked(), this doesn't force the view to slide
         # away from the Library on mobile.
-        self.content_stack.set_visible_child_name("dashboard")
-        self.content_page.set_title("Dashboard")
+        self.show_main_screen("dashboard", "Dashboard")
         self.dash_view.refresh()
 
     def discard_deck_views(self, deck_id=None):
         """Closes open study/edit/stats screens of a deck that was renamed or deleted (or of all decks)."""
-        prefixes = ("study_", "edit_", "stats_")
-        doomed = []
-        for page in list(self.content_stack.get_pages()):
-            name = page.get_name() or ""
-            if name in [f"{p}{deck_id}" for p in prefixes] if deck_id else name.startswith(prefixes):
-                doomed.append(page.get_child())
+        doomed = self.deck_screens(deck_id)
         if self.content_stack.get_visible_child() in doomed: self.show_dashboard_silently()
-        for child in doomed: self.content_stack.remove(child)
+        for child in doomed:
+            if child.get_parent(): self.content_stack.remove(child)
 
     # --- SEARCH ---
-    def on_search_toggled(self, btn):
-        reveal = btn.get_active()
-        self.search_revealer.set_reveal_child(reveal)
-        if reveal: self.search_entry.grab_focus()
-        else: self.search_entry.set_text("")
-
     def on_search_trigger(self, widget):
         """Triggered by Enter key or Search Button."""
         query = self.search_entry.get_text()
         if not query: return
-        
-        self.content_stack.set_visible_child_name("global_search")
+        self.show_results(lambda: db.search_global(query), f"No matches for '{query}'")
+
+    def on_tag_clicked(self, tag):
+        self.show_results(lambda: {"decks": [], "cards": db.get_cards_by_tag(tag), "tags": []},
+                          f"No cards are tagged #{tag}", cards_title=f"Cards tagged #{tag}")
+
+    CARDS_PER_PAGE = 100 # More rows than this at once make the app freeze for a moment
+
+    def show_results(self, find, nothing_found, cards_title="Cards"):
+        """`find` returns results like db.search_global(). It's called again after a card was edited."""
+        self.reload_results = lambda: self.show_results(find, nothing_found, cards_title)
+        self.show_main_screen("global_search", "Search")
         
         # FIX: Use set_show_content(True) instead of set_show_sidebar(False)
         self.split_view.set_show_content(True)
@@ -683,7 +721,7 @@ class FlipStackWindow(Adw.ApplicationWindow):
         while child := self.search_results_list.get_first_child(): 
             self.search_results_list.remove(child)
             
-        results = db.search_global(query)
+        results = find()
         
         def add_header(title):
             row = Gtk.ListBoxRow()
@@ -693,78 +731,70 @@ class FlipStackWindow(Adw.ApplicationWindow):
             row.set_child(lbl)
             self.search_results_list.append(row)
 
-        has_results = False
+        def add_clickable_row(title, subtitle, icon_name, callback):
+            # Titles are escaped, so 'P&L' becomes 'P&amp;L' safely
+            row = Adw.ActionRow(title=GLib.markup_escape_text(title), subtitle=subtitle, activatable=True)
+            row.add_suffix(Gtk.Image.new_from_icon_name(icon_name))
+            row.connect("activated", callback)
+            self.search_results_list.append(row)
 
         # 1. Deck Results
         if results['decks']:
-            has_results = True
             add_header("Decks")
             for deck in results['decks']:
-                # RAW TEXT
-                raw_name = deck['name']
-                # SAFE TEXT (Escaped)
-                clean_name = GLib.markup_escape_text(raw_name)
-                
-                row = Adw.ActionRow(title=clean_name, subtitle="Open Deck")
-                row.add_suffix(Gtk.Image.new_from_icon_name("folder-open-symbolic"))
-                
-                def open_deck_search(r, d=deck['id']):
-                    self.open_study_session(d)
-                
-                btn = Gtk.Button(icon_name="media-playback-start-symbolic", css_classes=["flat"])
-                btn.set_valign(Gtk.Align.CENTER)
-                btn.connect("clicked", lambda b, d=deck['id']: open_deck_search(None, d))
-                row.add_suffix(btn)
-                self.search_results_list.append(row)
+                add_clickable_row(deck['name'], "Open Deck", "media-playback-start-symbolic",
+                                  lambda r, d=deck['id']: self.open_study_session(d))
 
-        # 2. Card Results
-        if results['cards']:
-            has_results = True
-            add_header("Cards")
-            for res in results['cards']:
-                # RAW TEXT
-                raw_front = res['front'].replace("\n", " ")
-                raw_back = res['back'].replace("\n", " ")
-                raw_deck = res['deck_name']
-                
-                # SAFE TEXT (Escaped)
-                # We escape the content so 'P&L' becomes 'P&amp;L' safely
-                title = GLib.markup_escape_text(raw_front)
-                subtitle = GLib.markup_escape_text(f"{raw_deck} • {raw_back}")
-                
-                row = Adw.ActionRow(title=title, subtitle=subtitle)
-                row.set_subtitle_lines(1)
-                row.set_title_lines(1)
-                
-                # 1. EDIT BUTTON -> Quick Edit Modal
-                btn = Gtk.Button(icon_name="document-edit-symbolic", css_classes=["flat"])
-                btn.set_valign(Gtk.Align.CENTER)
-                # Pass 'res' which now includes 'id' thanks to Step 1
-                btn.connect("clicked", lambda b, c=res: self.quick_edit_card(c['deck_id'], c))
-                row.add_suffix(btn)
-                
-                # 2. DOUBLE CLICK -> Edit Deck Screen with Flash
-                ctrl = Gtk.GestureClick()
-                ctrl.set_button(1) # Left click
-                ctrl.connect("pressed", self.on_search_double_click, res['deck_id'], res['id'])
-                row.add_controller(ctrl)
-                
-                self.search_results_list.append(row)
-
-        # 3. Tag Results
+        # 2. Tag Results
         if results['tags']:
-            has_results = True
             add_header("Tags")
             for tag in results['tags']:
-                safe_tag = GLib.markup_escape_text(f"#{tag}")
-                row = Adw.ActionRow(title=safe_tag, subtitle="Filter by this tag")
-                row.add_suffix(Gtk.Image.new_from_icon_name("tag-symbolic"))
-                self.search_results_list.append(row)
+                add_clickable_row(f"#{tag}", "Show cards with this tag", "go-next-symbolic",
+                                  lambda r, t=tag: self.on_tag_clicked(t))
 
-        if not has_results:
-            # Escape the query too, just in case they searched for "&"
-            safe_query = GLib.markup_escape_text(query)
-            self.search_results_list.append(Adw.ActionRow(title="No results found", subtitle=f"No matches for '{safe_query}'"))
+        # 3. Card Results (last, because there can be many)
+        if results['cards']:
+            add_header(cards_title)
+            self.add_card_results(results['cards'])
+
+        if not any(results.values()):
+            self.search_results_list.append(Adw.ActionRow(title="No results found", subtitle=GLib.markup_escape_text(nothing_found)))
+
+    def add_card_results(self, cards):
+        for res in cards[:self.CARDS_PER_PAGE]:
+            # We escape the content so 'P&L' becomes 'P&amp;L' safely
+            title = GLib.markup_escape_text(res['front'].replace("\n", " "))
+            subtitle = GLib.markup_escape_text(f"{res['deck_name']} • {res['back']}".replace("\n", " "))
+
+            row = Adw.ActionRow(title=title, subtitle=subtitle)
+            row.set_subtitle_lines(1)
+            row.set_title_lines(1)
+
+            # 1. EDIT BUTTON -> Quick Edit Modal
+            btn = Gtk.Button(icon_name="document-edit-symbolic", css_classes=["flat"], tooltip_text="Edit")
+            btn.set_valign(Gtk.Align.CENTER)
+            btn.connect("clicked", lambda b, c=res: self.quick_edit_card(c['deck_id'], c))
+            row.add_suffix(btn)
+
+            # 2. DOUBLE CLICK -> Edit Deck Screen with Flash
+            ctrl = Gtk.GestureClick()
+            ctrl.set_button(1) # Left click
+            ctrl.connect("pressed", self.on_search_double_click, res['deck_id'], res['id'])
+            row.add_controller(ctrl)
+
+            self.search_results_list.append(row)
+
+        rest = cards[self.CARDS_PER_PAGE:]
+        if rest:
+            more = Adw.ActionRow(title="Show more", subtitle=f"{len(rest):,} more cards", activatable=True)
+            more.add_suffix(Gtk.Image.new_from_icon_name("pan-down-symbolic"))
+            def on_more(row):
+                position = row.get_index()
+                self.search_results_list.remove(row)
+                self.add_card_results(rest)
+                self.search_results_list.get_row_at_index(position).grab_focus() # Keeps the scroll position
+            more.connect("activated", on_more)
+            self.search_results_list.append(more)
 
     def on_search_double_click(self, gesture, n_press, x, y, deck_id, card_id):
         if n_press == 2:
@@ -795,23 +825,13 @@ class FlipStackWindow(Adw.ApplicationWindow):
 
     # --- EDITOR & UTILS ---
     def open_editor(self, deck_id, highlight_id=None):
-        n = f"edit_{deck_id}"
-        if e := self.content_stack.get_child_by_name(n): self.content_stack.remove(e)
-
         # Pass the highlight_id to the constructor
         editor = deck_editor.DeckEditor(deck_id, self.go_back_to_dashboard, highlight_card_id=highlight_id)
-        
-        self.content_stack.add_named(editor, n)
-        self.content_stack.set_visible_child_name(n)
-        self.content_page.set_title("Edit Deck")
+        self.show_deck_screen(f"edit_{deck_id}", editor, "Edit Deck")
         self.split_view.set_show_content(True)
 
     def open_stats_view(self, deck_id):
-        n = f"stats_{deck_id}"
-        if e := self.content_stack.get_child_by_name(n): self.content_stack.remove(e)
-        self.content_stack.add_named(performance_view.PerformanceView(deck_id, None, self.go_back_to_dashboard), n)
-        self.content_stack.set_visible_child_name(n)
-        self.content_page.set_title("Performance")
+        self.show_deck_screen(f"stats_{deck_id}", performance_view.PerformanceView(deck_id, None, self.go_back_to_dashboard), "Performance")
         self.split_view.set_show_content(True)
 
     # --- DIALOG WRAPPERS ---
@@ -1226,7 +1246,7 @@ class FlipStackWindow(Adw.ApplicationWindow):
         
         # Override refresh_list to update OUR search results instead of the editor list
         def on_refresh():
-            self.on_search_trigger(None) # Refresh search results
+            self.reload_results()
             
         temp_editor.refresh_list = on_refresh
         

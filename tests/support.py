@@ -37,8 +37,8 @@ class DataTest(unittest.TestCase):
 
     def make_deck(self, name="Deck", cards=1):
         deck_id = db.create_empty_deck(name)
-        for i in range(cards):
-            db.add_card_to_deck(deck_id, f"q{i}", f"a{i}")
+        with db._conn: # All at once: saving cards one by one is slow on a busy disk
+            db._insert_cards(db._conn, deck_id, [db._new_card(f"q{i}", f"a{i}") for i in range(cards)])
         return deck_id
 
     def deck_names(self):

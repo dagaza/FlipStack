@@ -421,6 +421,8 @@ class StudySession(Gtk.Box):
             if is_leech and self.get_root():
                 self.get_root().get_content().add_toast(Adw.Toast.new("Card suspended after 8 misses in a row. You can unsuspend it in Edit Deck."))
             
+            if self.nav_callback: self.nav_callback("progress", None)
+
         self.current_index += 1
         self.refresh_view()
 

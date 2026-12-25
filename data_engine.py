@@ -220,7 +220,7 @@ def _build_database(path, content=None, state=()):
     try:
         conn = _connect(tmp)
         try:
-            conn.executescript(_SCHEMA)
+            conn.executescript("BEGIN;" + _SCHEMA) # Saved together with the content below
             with conn:
                 if content: _insert_library(conn, content)
                 conn.executemany("INSERT INTO app_state VALUES (?, ?)", state)
@@ -371,6 +371,14 @@ def search_global(query):
         'tags': sorted(row["tag"] for row in matching("SELECT DISTINCT tag FROM card_tags", "tag")),
     }
 
+def get_cards_by_tag(tag):
+    """Returns cards from all decks in the same form as search_global()['cards']. Ignores case."""
+    same = [row["tag"] for row in _conn.execute("SELECT DISTINCT tag FROM card_tags") if row["tag"].lower() == tag.lower()]
+    return [dict(row) for row in _conn.execute(
+        "SELECT cards.id, front, back, deck_id, decks.name AS deck_name FROM cards JOIN decks ON decks.id = deck_id "
+        f"WHERE cards.id IN (SELECT card_id FROM card_tags WHERE tag IN ({', '.join('?' * len(same))})) "
+        "ORDER BY deck_id, cards.id", same)]
+
 # --- Asset Handling ---
 def save_asset(source_path, name=None):
     """
@@ -515,6 +523,12 @@ def update_card_progress(card_id, rating, session_id=None, hint_used=False):
 def load_stats():
     return {"streak": 0, "last_study_date": None,
             **dict(_conn.execute("SELECT key, value FROM app_state WHERE key IN ('streak', 'last_study_date')").fetchall())}
+
+def get_current_streak():
+    """The streak to show: 0 once a whole day was missed."""
+    stats = load_stats()
+    yesterday = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
+    return stats["streak"] if (stats["last_study_date"] or "") >= yesterday else 0
 
 def _update_streak():
     stats = load_stats()

@@ -120,6 +120,15 @@ class Cards(DataTest):
         self.assertEqual([d["id"] for d in db.search_global("animal")["decks"]], [deck])
         self.assertEqual(db.search_global("  "), {"decks": [], "cards": [], "tags": []})
 
+    def test_cards_by_tag(self):
+        a, b = self.make_deck("A", 0), self.make_deck("B", 0)
+        db.add_card_to_deck(a, "1", "x", None, None, ["Fauna", "fauna"])
+        db.add_card_to_deck(a, "2", "x", None, None, ["faunas"])
+        db.add_card_to_deck(b, "3", "x", None, None, ["other", "FAUNA"])
+        self.assertEqual([(c["front"], c["deck_name"]) for c in db.get_cards_by_tag("fauna")], [("1", "A"), ("3", "B")])
+        self.assertEqual(set(db.get_cards_by_tag("fauna")[0]), set(db.search_global("1")["cards"][0]))
+        self.assertEqual(db.get_cards_by_tag("missing"), [])
+
 
 class Reviews(DataTest):
     def rate(self, *ratings):
@@ -154,6 +163,13 @@ class Reviews(DataTest):
                     ("streak", before), ("last_study_date", (today - datetime.timedelta(days=days_ago)).isoformat())])
             self.rate(3)
             self.assertEqual(db.load_stats(), {"streak": after, "last_study_date": today.isoformat()})
+
+    def test_missed_days_end_the_streak(self):
+        self.assertEqual(db.get_current_streak(), 0)
+        for days_ago, shown in ((0, 5), (1, 5), (2, 0), (40, 0)):
+            day = (datetime.date.today() - datetime.timedelta(days=days_ago)).isoformat()
+            with db._conn: db._conn.executemany("INSERT OR REPLACE INTO app_state VALUES (?, ?)", [("streak", 5), ("last_study_date", day)])
+            self.assertEqual(db.get_current_streak(), shown)
 
     def test_failed_save_changes_nothing(self):
         deck = self.make_deck()

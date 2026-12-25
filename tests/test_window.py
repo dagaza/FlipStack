@@ -101,7 +101,6 @@ class WindowTest(DataTest):
     def test_rename_deck(self):
         deck, other = self.make_deck("Old name"), self.make_deck("Other")
         win = self.open_window()
-        win.open_study_session(other)
         win.open_study_session(deck)
 
         win.on_rename_deck(deck)
@@ -109,8 +108,13 @@ class WindowTest(DataTest):
         self.answer("rename", "C++ & <more>")
 
         self.assertEqual(self.deck_names(), ["C++ & <more>", "Other"])
-        self.assertEqual(self.open_screens(win), [f"study_{other}"])
+        self.assertEqual(list(win.progress_bars), [deck, other])
+        self.assertEqual(self.open_screens(win), [])
         self.assertEqual(win.content_stack.get_visible_child_name(), "dashboard")
+        win.open_study_session(other)
+        win.on_rename_deck(deck)
+        self.answer("rename", "C++")
+        self.assertEqual(self.open_screens(win), [f"study_{other}"]) # Other decks aren't disturbed
         for open_screen in (win.open_study_session, win.open_editor, win.open_stats_view): open_screen(deck)
 
     def test_rename_to_a_taken_name_changes_nothing(self):
@@ -197,6 +201,110 @@ class WindowTest(DataTest):
         self.text_views(dialog)[0].get_buffer().set_text("changed")
         dialog.response("save")
         self.assertEqual([c["front"] for c in db.load_deck(deck)], ["q0", "changed"])
+
+    def result_rows(self, win):
+        rows, i = [], 0
+        while row := win.search_results_list.get_row_at_index(i):
+            rows.append(row.get_title() if isinstance(row, Adw.ActionRow) else f"[{row.get_child().get_text()}]")
+            i += 1
+        return rows
+
+    def test_search_results(self):
+        deck = self.make_deck("Fauna & co", 0)
+        for front, tags in (("cat", ["fauna"]), ("dog <b>", ["Fauna", "pets"]), ("a fauna book", [])):
+            db.add_card_to_deck(deck, front, "x", None, None, tags)
+        win = self.open_window()
+        win.open_editor(deck)
+        win.search_entry.set_text("fauna")
+        win.on_search_trigger(None)
+        self.assertEqual(win.content_page.get_title(), "Search")
+        self.assertEqual(self.result_rows(win), ["[Decks]", "Fauna &amp; co", "[Tags]", "#Fauna", "#fauna", "[Cards]", "a fauna book"])
+
+        win.search_results_list.get_row_at_index(4).activate()
+        self.assertEqual(self.result_rows(win), ["[Cards tagged #fauna]", "cat", "dog &lt;b&gt;"])
+
+        # Editing a card refreshes the same results, not the ones for the search text
+        win.quick_edit_card(deck, db.get_cards_by_tag("fauna")[0])
+        dialog = self.dialogs.pop()
+        self.text_views(dialog)[0].get_buffer().set_text("tiger")
+        dialog.response("save")
+        self.assertEqual(self.result_rows(win), ["[Cards tagged #fauna]", "tiger", "dog &lt;b&gt;"])
+
+        win.on_search_trigger(None)
+        win.search_results_list.get_row_at_index(1).activate()
+        self.assertEqual(win.content_stack.get_visible_child_name(), f"study_{deck}")
+
+        win.search_entry.set_text("a & <b")
+        win.on_search_trigger(None)
+        self.assertEqual(self.result_rows(win), ["No results found"])
+
+    def test_many_results_are_shown_in_parts(self):
+        self.make_deck("Deck", 250)
+        win = self.open_window()
+        win.search_entry.set_text("q")
+        win.on_search_trigger(None)
+        for shown, more in ((100, "150 more cards"), (200, "50 more cards")):
+            rows = self.result_rows(win)
+            self.assertEqual(rows, ["[Cards]"] + [f"q{i}" for i in range(shown)] + ["Show more"])
+            row = win.search_results_list.get_row_at_index(shown + 1)
+            self.assertEqual(row.get_subtitle(), more)
+            row.activate()
+        self.assertEqual(self.result_rows(win), ["[Cards]"] + [f"q{i}" for i in range(250)])
+
+    def test_only_the_current_screen_is_kept(self):
+        decks = [self.make_deck(f"Deck {i}") for i in range(3)]
+        win = self.open_window()
+        for deck in decks + decks[:1]:
+            for open_screen, name in ((win.open_study_session, "study"), (win.open_editor, "edit"), (win.open_stats_view, "stats")):
+                for _ in range(2):
+                    open_screen(deck)
+                    self.assertEqual(self.open_screens(win), [f"{name}_{deck}"])
+                    self.assertEqual(win.content_stack.get_visible_child_name(), f"{name}_{deck}")
+        win.on_dashboard_clicked(None)
+        self.assertEqual(self.open_screens(win), [])
+
+    def test_show_performance_after_a_session(self):
+        session = self.study({})
+        session._finalize_rating(3)
+        self.win.handle_session_nav("stats", session.session_stats)
+        self.assertEqual(self.open_screens(self.win), [f"stats_{session.deck_id}"])
+        self.assertEqual(self.win.content_page.get_title(), "Stats: Study")
+
+    def test_sidebar_shows_progress_while_studying(self):
+        session = self.study({}, {})
+        bar = self.win.progress_bars[session.deck_id]
+        self.assertFalse(bar.get_visible())
+        for progress in (0.5, 1.0):
+            session._finalize_rating(3)
+            self.assertEqual((bar.get_visible(), bar.get_value()), (True, progress))
+        db.add_card_to_deck(session.deck_id, "new", "x")
+        self.win.on_dashboard_clicked(None)
+        self.assertAlmostEqual(bar.get_value(), 2 / 3)
+
+    def test_editor_list_follows_the_deck(self):
+        deck = self.make_deck("Deck", 5)
+        win = self.open_window()
+        win.open_editor(deck)
+        editor = win.content_stack.get_visible_child()
+        fronts = lambda: [item.card["front"] for item in editor.cards]
+        items = list(editor.cards)
+        cards = {c["front"]: c["id"] for c in db.load_deck(deck)}
+        db.edit_card(cards["q1"], "q1b", "x"); editor.refresh_list()
+        self.assertEqual(fronts(), ["q0", "q1b", "q2", "q3", "q4"])
+        self.assertEqual([a is b for a, b in zip(items, editor.cards)], [True] * 5) # Or the list would jump
+        db.edit_card(cards["q0"], "z", "x"); editor.refresh_list()
+        self.assertEqual(fronts(), ["q1b", "q2", "q3", "q4", "z"])
+        editor.toggle_sort(None)
+        self.assertEqual(fronts(), ["z", "q4", "q3", "q2", "q1b"])
+        for card_id in cards.values(): editor.on_delete_clicked(card_id)
+        for _ in range(2):
+            self.assertEqual(fronts(), [])
+            self.assertTrue(editor.no_cards.is_ancestor(editor.scroll))
+            db.add_card_to_deck(deck, "new", "x"); editor.refresh_list()
+            self.assertEqual(fronts(), ["new"])
+            self.assertTrue(editor.clamp.is_ancestor(editor.scroll))
+            self.assertFalse(editor.no_cards.is_ancestor(editor.scroll))
+            editor.on_delete_clicked(db.load_deck(deck)[0]["id"])
 
     def test_editor_changes_the_right_card(self):
         deck = self.make_deck("Deck", 3)
