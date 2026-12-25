@@ -9,9 +9,9 @@ gi.require_version('Adw', '1')
 from gi.repository import Gtk, Adw, Gdk, Gio, GObject, GLib
 
 class DeckEditor(Gtk.Box):
-    def __init__(self, filename, back_callback=None, highlight_card_id=None):
+    def __init__(self, deck_id, back_callback=None, highlight_card_id=None):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
-        self.filename = filename
+        self.deck_id = deck_id
         self.back_callback = back_callback
         self.highlight_card_id = highlight_card_id # <--- Store it
         # 0 = Default (Creation Date), 1 = A-Z, 2 = Z-A
@@ -29,8 +29,7 @@ class DeckEditor(Gtk.Box):
             btn_back.connect("clicked", lambda x: self.back_callback())
             header_box.append(btn_back)
         
-        title_text = filename.replace('.json', '').replace('_', ' ').title()
-        title = Gtk.Label(label=f"Edit: {title_text}")
+        title = Gtk.Label(label=f"Edit: {db.get_deck(deck_id)['name']}")
         title.add_css_class("title-2")
         title.set_ellipsize(3) 
         header_box.append(title)
@@ -102,7 +101,7 @@ class DeckEditor(Gtk.Box):
 
     def refresh_list(self):
         while child := self.list_box.get_first_child(): self.list_box.remove(child)
-        cards = db.load_deck(self.filename)
+        cards = db.load_deck(self.deck_id)
 
        # --- 2-STATE SORTING ---
         if self.sort_mode == 0:   # A -> Z
@@ -171,7 +170,7 @@ class DeckEditor(Gtk.Box):
             self.highlight_card_id = None
 
     def on_delete_clicked(self, card_id):
-        if card_id: db.delete_card(self.filename, card_id); self.refresh_list()
+        if card_id: db.delete_card(card_id); self.refresh_list()
 
     # FIX: Unified Dialog for ADD and EDIT with Media Support
     def show_card_dialog(self, mode, card=None):
@@ -288,10 +287,10 @@ class DeckEditor(Gtk.Box):
                 
                 if new_f and new_b:
                     if mode == "add":
-                        db.add_card_to_deck(self.filename, new_f, new_b, self.temp_img, self.temp_aud, tags, hint_val)
+                        db.add_card_to_deck(self.deck_id, new_f, new_b, self.temp_img, self.temp_aud, tags, hint_val)
                     else:
                         is_suspended = not self.unsuspend_flag and card.get("suspended", False)
-                        db.edit_card(self.filename, card["id"], new_f, new_b, self.temp_img, self.temp_aud, tags, is_suspended, hint_val)
+                        db.edit_card(card["id"], new_f, new_b, self.temp_img, self.temp_aud, tags, is_suspended, hint_val)
                     self.refresh_list()
         
         dialog.connect("response", on_response); dialog.present()

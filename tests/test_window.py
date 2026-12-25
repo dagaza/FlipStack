@@ -48,12 +48,12 @@ class WindowTest(DataTest):
 
     def study(self, *cards):
         """Opens a session for the given cards and returns it. Cards are dicts of non-default fields."""
-        fname = self.make_deck("Study", len(cards))
-        deck = db.load_deck(fname)
-        for i, (saved, fields) in enumerate(zip(deck, cards)): saved.update(id=str(i), **fields)
-        db.save_deck(fname, deck)
+        deck_id = self.make_deck("Study", len(cards))
+        for saved, fields in zip(db.load_deck(deck_id), cards):
+            for field, value in fields.items():
+                with db._conn: db._conn.execute(f"UPDATE cards SET {field} = ? WHERE id = ?", (value, saved["id"]))
         self.win = self.open_window()
-        self.win.open_study_session(fname)
+        self.win.open_study_session(deck_id)
         return self.win.content_stack.get_visible_child()
 
     def current(self, session):
@@ -74,18 +74,22 @@ class WindowTest(DataTest):
         win.toast_overlay = mock.Mock(add_toast=lambda t: shown.append(t.get_title()))
         return shown
 
-    def save_card_dialog(self, session, card=None, front=None):
-        """Saves the add/edit dialog, optionally with new text on the front."""
-        session.show_card_dialog("edit" if card else "add", card)
-        dialog = self.dialogs.pop()
-        views = []
+    def text_views(self, dialog):
+        found = []
         def find(widget):
-            if isinstance(widget, Gtk.TextView): views.append(widget)
+            if isinstance(widget, Gtk.TextView): found.append(widget)
             child = widget.get_first_child()
             while child:
                 find(child)
                 child = child.get_next_sibling()
         find(dialog.get_extra_child())
+        return found
+
+    def save_card_dialog(self, session, card=None, front=None):
+        """Saves the add/edit dialog, optionally with new text on the front."""
+        session.show_card_dialog("edit" if card else "add", card)
+        dialog = self.dialogs.pop()
+        views = self.text_views(dialog)
         views[0].get_buffer().set_text(front)
         if not card: views[1].get_buffer().set_text("back")
         dialog.response("save")
@@ -95,56 +99,151 @@ class WindowTest(DataTest):
                       if p.get_name().startswith(("study_", "edit_", "stats_")))
 
     def test_rename_deck(self):
-        fname = self.make_deck("Old Name")
-        other = self.make_deck("Other")
+        deck, other = self.make_deck("Old name"), self.make_deck("Other")
         win = self.open_window()
         win.open_study_session(other)
-        win.open_study_session(fname)
-        session = win.content_stack.get_visible_child()
+        win.open_study_session(deck)
 
-        win.on_rename_deck(fname)
-        self.assertEqual(self.dialogs[0].get_extra_child().get_text(), "Old Name")
-        self.answer("rename", "New Name")
+        win.on_rename_deck(deck)
+        self.assertEqual(self.dialogs[0].get_extra_child().get_text(), "Old name")
+        self.answer("rename", "C++ & <more>")
 
-        self.assertEqual(sorted(db.get_all_decks()), ["new_name.json", other])
+        self.assertEqual(self.deck_names(), ["C++ & <more>", "Other"])
         self.assertEqual(self.open_screens(win), [f"study_{other}"])
         self.assertEqual(win.content_stack.get_visible_child_name(), "dashboard")
-        session._finalize_rating(3) # A rating that was still in progress
-        self.assertEqual(sorted(db.get_all_decks()), ["new_name.json", other])
+        for open_screen in (win.open_study_session, win.open_editor, win.open_stats_view): open_screen(deck)
 
     def test_rename_to_a_taken_name_changes_nothing(self):
-        fname, other = self.make_deck("A"), self.make_deck("B")
+        deck = self.make_deck("A"); self.make_deck("B")
         win = self.open_window()
-        win.on_rename_deck(fname)
+        shown = self.toasts(win)
+        win.on_rename_deck(deck)
         self.answer("rename", "B")
-        self.assertEqual(sorted(db.get_all_decks()), [fname, other])
+        self.assertEqual(self.deck_names(), ["A", "B"])
+        self.assertIn("taken", shown[0])
 
     def test_delete_closes_the_decks_screens(self):
-        fname = self.make_deck()
+        deck = self.make_deck()
         win = self.open_window()
-        win.open_study_session(fname)
-        win.open_editor(fname)
-        win.on_delete_deck(fname)
+        win.open_study_session(deck)
+        session = win.content_stack.get_visible_child()
+        self.rate(session, 3)
+        win.open_editor(deck)
+        win.on_delete_deck(deck)
         self.answer("delete")
-        self.assertEqual(db.get_all_decks(), [])
+        self.assertEqual(db.get_decks(), [])
         self.assertEqual(self.open_screens(win), [])
+        self.wait(0.25) # The rating that was still in progress
+        self.assertEqual(db.get_heatmap_data(), {})
 
     def test_restore(self):
-        fname = self.make_deck()
+        deck = self.make_deck()
         backup = db.create_backup()
         win = self.open_window()
-        win.open_study_session(fname)
-        db.delete_deck(fname)
+        win.open_study_session(deck)
+        db.delete_deck(deck)
         db.save_settings({"first_run": False, "sound_enabled": True})
 
         win.confirm_restore(backup)
         self.answer("cancel")
-        self.assertEqual(db.get_all_decks(), [])
+        self.assertEqual(db.get_decks(), [])
         win.confirm_restore(backup)
         self.answer("restore")
-        self.assertEqual(db.get_all_decks(), [fname])
+        self.assertEqual(self.deck_names(), ["Deck"])
         self.assertFalse(win.settings["sound_enabled"])
         self.assertEqual(self.open_screens(win), [])
+
+    def test_deck_menu(self):
+        """Every item in a deck's menu must reach the right deck."""
+        self.make_deck("Other")
+        deck = self.make_deck("Deck")
+        db.add_category("Languages")
+        win = self.open_window()
+        for action, screen in (("deck_edit", "edit"), ("deck_stats", "stats")):
+            win.activate_action(f"win.{action}", GLib.Variant("x", deck))
+            self.assertEqual(win.content_stack.get_visible_child_name(), f"{screen}_{deck}")
+        win.activate_action("win.deck_move", GLib.Variant("x", deck))
+        dropdown = self.dialogs[0].get_extra_child().get_last_child()
+        self.assertEqual(dropdown.get_selected(), 0)
+        dropdown.set_selected(1)
+        self.answer("move")
+        self.assertEqual(db.get_deck(deck)["category"], "Languages")
+        with mock.patch.object(win, "save_export_file") as export:
+            win.activate_action("win.deck_export", GLib.Variant("x", deck))
+        export.assert_called_once_with(deck)
+        win.activate_action("win.deck_rename", GLib.Variant("x", deck)); self.answer("rename", "Renamed")
+        win.activate_action("win.deck_delete", GLib.Variant("x", deck)); self.answer("delete")
+        self.assertEqual(self.deck_names(), ["Other"])
+
+    def test_sidebar(self):
+        db.add_category("Languages")
+        for name, category in (("Deck 10", None), ("Deck 2", None), ("C & C++", "Languages")):
+            db.create_empty_deck(name, category or "Uncategorized")
+        win = self.open_window()
+        ids = {d["id"]: d["name"] for d in db.get_decks()}
+        rows, i = [], 0
+        while row := win.deck_list.get_row_at_index(i):
+            if hasattr(row, "_deck_id"): rows.append(ids[row._deck_id])
+            i += 1
+        self.assertEqual(rows, ["Deck 2", "Deck 10", "C & C++"])
+
+    def test_search_and_quick_edit(self):
+        deck = self.make_deck("Searchable <b> deck", 2)
+        win = self.open_window()
+        win.search_entry.set_text("q1")
+        win.on_search_trigger(None)
+        win.quick_edit_card(deck, db.search_global("q1")["cards"][0])
+        dialog = self.dialogs.pop()
+        self.text_views(dialog)[0].get_buffer().set_text("changed")
+        dialog.response("save")
+        self.assertEqual([c["front"] for c in db.load_deck(deck)], ["q0", "changed"])
+
+    def test_editor_changes_the_right_card(self):
+        deck = self.make_deck("Deck", 3)
+        win = self.open_window()
+        win.open_editor(deck)
+        editor = win.content_stack.get_visible_child()
+        cards = db.load_deck(deck)
+        editor.show_card_dialog("edit", cards[1])
+        dialog = self.dialogs.pop()
+        self.text_views(dialog)[0].get_buffer().set_text("changed")
+        dialog.response("save")
+        editor.confirm_delete(cards[0])
+        self.answer("delete")
+        self.assertEqual([c["front"] for c in db.load_deck(deck)], ["changed", "q2"])
+
+    def test_first_run_creates_the_tutorial(self):
+        db.save_settings({})
+        self.open_window().show_welcome_dialog()
+        self.assertEqual(self.deck_names(), ["Welcome to FlipStack"])
+
+    def test_messages_from_a_conversion_are_shown(self):
+        db._notices.append("a & b.json is damaged")
+        with mock.patch.object(Adw.ToastOverlay, "add_toast") as add_toast: self.open_window()
+        self.assertEqual(add_toast.call_args[0][0].get_title(), "a &amp; b.json is damaged")
+
+    def test_library_that_cannot_be_opened(self):
+        self.make_deck("Restored")
+        backup = db.create_backup()
+        db.close_library()
+        with open(db.DB_FILE, "wb") as f: f.write(b"garbage")
+        app = main.FlipStackApp()
+        app.set_application_id("io.github.dagaza.FlipStack.Tests2")
+        app.set_flags(Gio.ApplicationFlags.NON_UNIQUE)
+        app.register(None)
+        with mock.patch.object(Gtk.Window, "present"):
+            app.activate()
+            window, = app.get_windows()
+            self.assertIsInstance(window, main.LibraryErrorWindow)
+            self.assertIn("damaged", window.page.get_description())
+            self.assertIsNotNone(window.page.get_child())
+            window.restore_from(self.work + "/missing.zip")
+            self.assertEqual(window.page.get_title(), "Restore Failed")
+            window.restore_from(backup)
+            window, = app.get_windows()
+        self.addCleanup(window.destroy)
+        self.assertIsInstance(window, main.FlipStackWindow)
+        self.assertEqual(self.deck_names(), ["Restored"])
 
     def test_shortcuts_work_right_after_opening_a_deck(self):
         session = self.study({}, {})
@@ -179,8 +278,7 @@ class WindowTest(DataTest):
     def test_cards_deleted_elsewhere_leave_the_session(self):
         session = self.study(*[{}] * 5)
         for _ in range(2): session._finalize_rating(3)
-        db.delete_card(session.filename, "0")
-        db.delete_card(session.filename, "3")
+        for i in (0, 3): db.delete_card(session.cards[i]["id"])
         session.sync_cards()
         self.assertEqual(self.current(session), "q2")
         self.assertEqual([c["front"] for c in session.cards], ["q1", "q2", "q4"])
@@ -196,7 +294,7 @@ class WindowTest(DataTest):
         with mock.patch.object(self.win.toast_overlay, "add_toast") as add_toast:
             session._finalize_rating(1)
         self.assertIn("suspended", add_toast.call_args[0][0].get_title())
-        self.assertTrue(db.load_deck(session.filename)[0]["suspended"])
+        self.assertTrue(db.load_deck(session.deck_id)[0]["suspended"])
 
     def test_rating_goes_to_the_rated_card_when_the_order_changes(self):
         changes = {"cram": lambda s: s.on_cram_toggled(None, force_on=True),
@@ -209,23 +307,23 @@ class WindowTest(DataTest):
                 self.rate(session, 1)
                 change(session)
                 self.wait(0.25)
-                missed = [c["front"] for c in db.load_deck(session.filename) if c["miss_streak"]]
+                missed = [c["front"] for c in db.load_deck(session.deck_id) if c["miss_streak"]]
                 self.assertEqual(missed, ["q0"])
-                self.assertEqual(len(db.get_deck_history(session.filename)), 1)
-                db.delete_deck(session.filename)
+                self.assertEqual(len(db.get_deck_history(session.deck_id)), 1)
+                db.delete_deck(session.deck_id)
 
     def test_rating_is_saved_after_the_flash(self):
         session = self.study({}, {})
         self.rate(session, 3)
-        self.assertEqual(db.get_deck_history(session.filename), [])
+        self.assertEqual(db.get_deck_history(session.deck_id), [])
         self.wait(0.25)
-        self.assertEqual(len(db.get_deck_history(session.filename)), 1)
+        self.assertEqual(len(db.get_deck_history(session.deck_id)), 1)
         self.assertEqual(self.current(session), "q1")
 
     def test_import_says_what_happened(self):
         win = self.open_window()
         shown = self.toasts(win)
-        for filename, content in (("good.CSV", "a,b"), ("bad.csv", "nothing"), ("notes.txt", "a,b")):
+        for filename, content in (("good_deck.CSV", "a,b"), ("bad.csv", "nothing"), ("notes.txt", "a,b")):
             path = os.path.join(self.work, filename)
             with open(path, "w") as f: f.write(content)
             win.import_from(path)
@@ -235,7 +333,7 @@ class WindowTest(DataTest):
         self.assertIn("no cards", shown[1])
         self.assertIn(".csv or .apkg", shown[2])
         self.assertIn("Support older Anki versions", shown[3])
-        self.assertEqual(db.get_all_decks(), ["good.json"])
+        self.assertEqual(self.deck_names(), ["good deck"])
 
 
 if __name__ == "__main__":

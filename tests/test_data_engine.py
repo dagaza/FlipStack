@@ -1,4 +1,5 @@
-"""Data-safety tests. They run against a temporary folder, never your real data."""
+"""Data tests. They run against a temporary folder, never your real data."""
+import datetime
 import json
 import os
 import shutil
@@ -11,182 +12,339 @@ import unittest
 import zipfile
 from unittest import mock
 
-from support import DATA_HOME, ROOT, DataTest, db
+from support import DATA_HOME, ROOT, DataTest, db, read, snapshot, write
 
 
-def write(path, content):
-    with open(path, "wb" if isinstance(content, bytes) else "w") as f:
-        f.write(content)
-    return path
+class Decks(DataTest):
+    def test_similar_names_are_separate_decks(self):
+        ids = [self.make_deck(name, i) for i, name in enumerate(("C", "C#", "C++", "???", "a/b"))]
+        self.assertEqual(self.deck_names(), ["C", "C#", "C++", "???", "a/b"])
+        self.assertEqual([len(db.load_deck(i)) for i in ids], [0, 1, 2, 3, 4])
 
+    def test_taken_names_get_a_number(self):
+        for name in ("Spanish", "spanish", " Spanish ", ""): db.create_empty_deck(name)
+        self.assertEqual(self.deck_names(), ["Spanish", "spanish 2", "Spanish 3", "Deck"])
 
-def read(path):
-    with open(path, "rb") as f:
-        return f.read()
-
-
-def deck_path(fname):
-    return os.path.join(db.DATA_DIR, fname)
-
-
-class ExistingDecksAreNeverOverwritten(DataTest):
-    def test_names_that_map_to_the_same_file(self):
-        first = self.make_deck("C", 3)
-        second = db.create_empty_deck("C#")
-        self.assertNotEqual(first, second)
-        self.assertEqual(len(db.load_deck(first)), 3)
-
-    def test_csv_import(self):
+    def test_import_never_touches_an_existing_deck(self):
         first = self.make_deck("Spanish", 5)
-        path = write(os.path.join(self.work, "spanish.csv"), "hola,hello\n")
-        self.assertTrue(db.import_csv(path, "spanish"))
+        self.assertTrue(db.import_csv(write(self.work + "/x.csv", "hola,hello"), "Spanish"))
+        self.assertEqual(self.deck_names(), ["Spanish", "Spanish 2"])
         self.assertEqual(len(db.load_deck(first)), 5)
-        self.assertEqual(len(db.get_all_decks()), 2)
 
-    def test_name_without_usable_characters(self):
-        self.assertEqual(db.create_empty_deck("???"), "deck.json")
+    def test_rename(self):
+        a, b = self.make_deck("A"), self.make_deck("B")
+        self.assertFalse(db.rename_deck(a, "b"))
+        self.assertFalse(db.rename_deck(a, "  "))
+        self.assertTrue(db.rename_deck(a, "a")) # Only the case changed
+        self.assertEqual(self.deck_names(), ["a", "B"])
+
+    def test_mastery(self):
+        deck = self.make_deck(cards=4)
+        cards = db.load_deck(deck)
+        for card in cards[:2]: db.update_card_progress(card["id"], 3)
+        db.edit_card(cards[1]["id"], "q", "a", suspended=True)
+        self.assertEqual(db.get_deck(deck)["mastery"], 0.25)
+        self.assertEqual(db.get_deck(db.create_empty_deck("Empty"))["mastery"], 0.0)
+
+    def test_deleting_keeps_the_activity(self):
+        deck = self.make_deck("A")
+        db.update_card_progress(db.load_deck(deck)[0]["id"], 3)
+        card_id = db.load_deck(deck)[0]["id"]
+        db.delete_deck(deck)
+        self.assertEqual(db.get_heatmap_data(), {datetime.date.today().isoformat(): 1})
+        self.assertIsNone(db.get_deck(deck))
+        self.assertEqual(db.load_deck(deck), [])
+        self.assertFalse(db.update_card_progress(card_id, 3))  # A session that was still open
+        self.assertEqual(sum(db.get_heatmap_data().values()), 1)
+
+    def test_ids_are_never_reused(self):
+        deck = self.make_deck()
+        card_id = db.load_deck(deck)[0]["id"]
+        db.delete_deck(deck)
+        new = self.make_deck()
+        self.assertNotEqual(new, deck)
+        self.assertNotEqual(db.load_deck(new)[0]["id"], card_id)
 
     def test_tutorial_is_created_once(self):
-        fname = db.create_tutorial_deck()
-        count = len(db.load_deck(fname))
-        db.add_card_to_deck(fname, "mine", "x")
-        self.assertEqual(db.create_tutorial_deck(), fname)
-        self.assertEqual(len(db.load_deck(fname)), count + 1)
-        self.assertEqual(db.get_all_decks(), [fname])
+        deck = db.create_tutorial_deck()
+        count = len(db.load_deck(deck))
+        self.assertGreater(count, 10)
+        db.add_card_to_deck(deck, "mine", "x")
+        self.assertEqual(db.create_tutorial_deck(), deck)
+        self.assertEqual(len(db.load_deck(deck)), count + 1)
+        self.assertEqual(db.get_deck(deck)["category"], "FlipStack Tutorial")
 
 
-class DamagedFiles(DataTest):
-    def test_damaged_deck_survives_the_next_save(self):
-        fname = self.make_deck(cards=20)
-        damaged = read(deck_path(fname))[:-20]
-        write(deck_path(fname), damaged)
-        db.add_card_to_deck(fname, "new", "card")
-        self.assertEqual(read(deck_path(fname) + ".damaged"), damaged)
-        self.assertEqual(len(db.load_deck(fname)), 1)
-        self.assertEqual(db.get_all_decks(), [fname])
+class Categories(DataTest):
+    def test_life_cycle(self):
+        for name in ("A", "B", "A", "Uncategorized"): db.add_category(name)
+        self.assertEqual(db.get_categories(), ["Uncategorized", "A", "B"])
+        deck = db.create_empty_deck("Deck", "A")
+        self.assertFalse(db.rename_category("A", "B"))
+        self.assertFalse(db.rename_category("A", "Uncategorized"))
+        self.assertTrue(db.rename_category("A", "C"))
+        self.assertEqual(db.get_deck(deck)["category"], "C")
+        db.set_deck_category(deck, "B")
+        self.assertEqual(db.get_deck(deck)["category"], "B")
+        db.delete_category("B")
+        self.assertEqual(db.get_deck(deck)["category"], "Uncategorized")
+        self.assertEqual(db.get_categories(), ["Uncategorized", "C"])
 
-    def test_damaged_history_survives_a_review(self):
-        write(db.HISTORY_FILE, '[{"deck": "x"')
-        db.log_review("x", 3)
-        self.assertEqual(read(db.HISTORY_FILE + ".damaged"), b'[{"deck": "x"')
 
-    def test_each_damaged_version_is_kept_once(self):
-        fname = self.make_deck()
-        for content in ("[1", "[1", "[2"):
-            write(deck_path(fname), content)
-            db.load_deck(fname)
-        self.assertEqual(read(deck_path(fname) + ".damaged"), b"[1")
-        self.assertEqual(read(deck_path(fname) + ".damaged2"), b"[2")
-        self.assertEqual(db.take_damaged_file_names(), [fname])
-        self.assertEqual(db.take_damaged_file_names(), [])
+class Cards(DataTest):
+    def test_edit(self):
+        image = write(self.work + "/cat.png", b"cat")
+        deck = db.create_empty_deck("Deck")
+        db.add_card_to_deck(deck, "q", "a", image, None, ["x", "y", "x"], "hint")
+        card = db.load_deck(deck)[0]
+        self.assertEqual((card["image"], card["tags"], card["hint"]), ("cat.png", ["x", "y", "x"], "hint"))
+        db.edit_card(card["id"], "q2", "a2", card["image"], None, ["z"], True, None)
+        card = db.load_deck(deck)[0]
+        self.assertEqual((card["front"], card["image"], card["tags"], card["hint"], card["suspended"]),
+                         ("q2", "cat.png", ["z"], "", True))
+        db.edit_card(card["id"], "q2", "a2", None, write(self.work + "/a.oga", b"meow"))
+        card = db.load_deck(deck)[0]
+        self.assertEqual((card["image"], card["audio"], card["tags"]), (None, "a.oga", ["z"]))
+        db.edit_card(12345, "x", "y")
+        db.delete_card(card["id"])
+        self.assertEqual(db.load_deck(deck), [])
+
+    def test_search(self):
+        deck = db.create_empty_deck("Animales")
+        db.add_card_to_deck(deck, "ÑANDÚ", "bird 100%", None, None, ["Fauna"])
+        db.add_card_to_deck(deck, "cat", "gato", None, None, ["fauna", "pets"])
+        self.assertEqual([c["front"] for c in db.search_global("ñandú")["cards"]], ["ÑANDÚ"])
+        self.assertEqual([c["front"] for c in db.search_global("0%")["cards"]], ["ÑANDÚ"])
+        self.assertEqual(db.search_global("%")["cards"][0]["deck_name"], "Animales")
+        self.assertEqual(db.search_global("FAUNA")["tags"], ["Fauna", "fauna"])
+        self.assertEqual([d["id"] for d in db.search_global("animal")["decks"]], [deck])
+        self.assertEqual(db.search_global("  "), {"decks": [], "cards": [], "tags": []})
+
+
+class Reviews(DataTest):
+    def rate(self, *ratings):
+        deck = self.make_deck()
+        card_id = db.load_deck(deck)[0]["id"]
+        results = [db.update_card_progress(card_id, r, "s", r == 2) for r in ratings]
+        return deck, db.load_deck(deck)[0], results
+
+    def test_scheduling(self):
+        for ratings, bucket, days in (((3,), 1, 2), ((2,), 1, 2), ((1,), 0, 0), ((3, 3, 2), 2, 4), ((3, 3, 1), 0, 0)):
+            with self.subTest(ratings):
+                _, card, _ = self.rate(*ratings)
+                due = datetime.date.today() + datetime.timedelta(days=days)
+                self.assertEqual((card["bucket"], card["next_review"]), (bucket, due.isoformat()))
+
+    def test_leech(self):
+        _, card, results = self.rate(*[1] * 8)
+        self.assertEqual(results, [False] * 7 + [True])
+        self.assertTrue(card["suspended"])
+
+    def test_history_says_which_card(self):
+        deck, card, _ = self.rate(3, 2)
+        history = db.get_deck_history(deck)
+        self.assertEqual([(h["card_id"], h["rating"], h["session_id"], h["hint_used"]) for h in history],
+                         [(card["id"], 3, "s", False), (card["id"], 2, "s", True)])
+
+    def test_streak(self):
+        today = datetime.date.today()
+        for days_ago, before, after in ((0, 5, 5), (1, 5, 6), (2, 5, 1)):
+            with db._conn:
+                db._conn.executemany("INSERT OR REPLACE INTO app_state VALUES (?, ?)", [
+                    ("streak", before), ("last_study_date", (today - datetime.timedelta(days=days_ago)).isoformat())])
+            self.rate(3)
+            self.assertEqual(db.load_stats(), {"streak": after, "last_study_date": today.isoformat()})
+
+    def test_failed_save_changes_nothing(self):
+        deck = self.make_deck()
+        card = db.load_deck(deck)[0]
+        with mock.patch.object(db, "_update_streak", side_effect=sqlite3.OperationalError("disk full")):
+            with self.assertRaises(db.DatabaseError):
+                db.update_card_progress(card["id"], 3)
+        self.assertEqual(db.load_deck(deck), [card])
+        self.assertEqual(db.get_deck_history(deck), [])
+
+
+class Settings(DataTest):
+    def test_damaged_file_is_kept(self):
+        write(db.SETTINGS_FILE, '{"theme": "da')
+        self.assertEqual(db.load_settings(), {"sound_enabled": True})
+        self.assertEqual(read(db.SETTINGS_FILE + ".damaged"), b'{"theme": "da')
+        self.assertIn("settings.json is damaged", db.take_notices()[0])
+        db.load_settings()
+        self.assertEqual(db.take_notices(), [])
 
     def test_failed_save_keeps_the_old_file(self):
-        fname = self.make_deck(cards=3)
-        before = read(deck_path(fname))
-        with self.assertRaises(TypeError):
-            db.save_deck(fname, [{"front": "ok"}, {"front": object()}])
-        with mock.patch.object(db.os, "replace", side_effect=OSError("disk full")):
-            with self.assertRaises(OSError):
-                db.save_deck(fname, [])
-        self.assertEqual(read(deck_path(fname)), before)
-        self.assertEqual(os.listdir(db.DATA_DIR), [fname])
+        db.save_settings({"theme": "dark"})
+        os.chmod(db.SETTINGS_FILE, 0o600)
+        with self.assertRaises(TypeError): db.save_settings({"a": 1, "b": object()})
+        self.assertEqual(db.load_settings()["theme"], "dark")
+        db.save_settings({"theme": "light"})
+        self.assertEqual(stat.S_IMODE(os.stat(db.SETTINGS_FILE).st_mode), 0o600)
+        self.assertEqual([f for f in os.listdir(db.BASE_DIR) if f.startswith(".saving")], [])
+
+
+class OpeningTheLibrary(DataTest):
+    def reopen(self, content=None):
+        db.close_library()
+        if content is not None: write(db.DB_FILE, content)
+        db.open_library()
+
+    def test_data_is_still_there(self):
+        deck = self.make_deck("Deck", 3)
+        self.reopen()
+        self.assertEqual(len(db.load_deck(deck)), 3)
+
+    def test_damaged_files(self):
+        self.make_deck("Deck", 200)
+        db.close_library()
+        good = read(db.DB_FILE)
+        for name, content in {"garbage": b"not a database" * 100, "empty": b"", "cut short": good[:len(good) // 2],
+                              "overwritten": good[:4096] + b"\xff" * 8192 + good[12288:]}.items():
+            with self.subTest(name):
+                with self.assertRaises(db.LibraryError) as e: self.reopen(content)
+                self.assertTrue(e.exception.is_damaged)
+                self.assertEqual(read(db.DB_FILE), content) # Nothing was "repaired" or replaced
+
+    def test_newer_version(self):
+        db._conn.execute("PRAGMA user_version = 99")
+        with self.assertRaises(db.LibraryError) as e: self.reopen()
+        self.assertFalse(e.exception.is_damaged)
+        self.assertIn("newer version", str(e.exception))
 
     @unittest.skipIf(os.geteuid() == 0, "root can read everything")
-    def test_unreadable_deck_is_not_replaced(self):
-        fname = self.make_deck(cards=3)
-        os.chmod(deck_path(fname), 0)
-        self.assertEqual(db.load_deck(fname), [])
-        with self.assertRaises(PermissionError):
-            db.add_card_to_deck(fname, "q", "a")
-        os.chmod(deck_path(fname), 0o644)
-        self.assertEqual(len(db.load_deck(fname)), 3)
-
-    def test_saving_keeps_file_permissions(self):
-        fname = self.make_deck()
-        os.chmod(deck_path(fname), 0o600)
-        db.add_card_to_deck(fname, "q", "a")
-        self.assertEqual(stat.S_IMODE(os.stat(deck_path(fname)).st_mode), 0o600)
+    def test_no_permission_is_not_damage(self):
+        os.chmod(db.DB_FILE, 0)
+        self.addCleanup(os.chmod, db.DB_FILE, 0o600)
+        with self.assertRaises(db.LibraryError) as e: self.reopen()
+        self.assertFalse(e.exception.is_damaged)
 
 
 class BackupAndRestore(DataTest):
     def make_library(self):
-        img = write(os.path.join(self.work, "cat.png"), b"cat picture")
-        fname = db.create_empty_deck("Animals", "Biology")
         db.add_category("Biology")
-        db.add_card_to_deck(fname, "cat", "gato", img)
-        db.update_card_progress(fname, db.load_deck(fname)[0]["id"], 3)
+        deck = db.create_empty_deck("Animals", "Biology")
+        db.add_card_to_deck(deck, "cat", "gato", write(self.work + "/cat.png", b"cat picture"), None, ["pets"])
+        db.update_card_progress(db.load_deck(deck)[0]["id"], 3)
         db.save_settings({"theme": "dark"})
-        return fname
+        return deck
 
-    def snapshot(self):
-        return {os.path.relpath(os.path.join(d, f), db.BASE_DIR): read(os.path.join(d, f))
-                for d, _, files in os.walk(db.BASE_DIR) if d != db.BACKUP_DIR for f in files}
+    def state(self):
+        files = snapshot(db.BASE_DIR)
+        del files["flipstack.db"]
+        return db.dump_library(db._conn), files
 
     def test_round_trip(self):
-        fname = self.make_library()
-        before = self.snapshot()
-        self.assertIn("assets/cat.png", before)
+        deck = self.make_library()
+        before = self.state()
         backup = db.create_backup()
+        with zipfile.ZipFile(backup) as z:
+            self.assertEqual(sorted(z.namelist()), ["assets/cat.png", "flipstack-backup.json", "flipstack.db", "settings.json"])
 
-        db.delete_deck(fname)
+        db.delete_deck(deck)
         os.remove(db.get_asset_path("cat.png"))
         self.make_deck("Added later")
         db.save_settings({"theme": "light"})
 
         self.assertTrue(db.restore_backup(backup))
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.state(), before)
+        self.make_deck("Still works")
         self.assertEqual(len(os.listdir(db.BACKUP_DIR)), 2) # Includes the safety backup
 
     def test_backups_in_the_same_second_are_kept(self):
-        self.make_deck()
         self.assertEqual(len({db.create_backup() for _ in range(3)}), 3)
-
-    def test_old_decks_only_backup(self):
-        old_zip = os.path.join(self.work, "old.zip")
-        with zipfile.ZipFile(old_zip, "w") as z:
-            z.writestr("home/me/FlipStack/user_data/decks/", "")
-            z.writestr("home/me/FlipStack/user_data/decks/old.json", '[{"id": "1", "front": "q", "back": "a"}]')
-        other = self.make_deck("Other")
-        self.assertTrue(db.restore_backup(old_zip))
-        self.assertEqual(len(db.load_deck("old.json")), 1)
-        self.assertEqual(len(db.load_deck(other)), 1)
 
     def test_bad_files_change_nothing(self):
         self.make_library()
-        before = self.snapshot()
+        before = self.state()
         good = read(db.create_backup())
-        unrelated = os.path.join(self.work, "unrelated.zip")
-        with zipfile.ZipFile(unrelated, "w") as z:
-            z.writestr("holiday.txt", "hi")
-        for path in (unrelated,
-                     write(os.path.join(self.work, "cut.zip"), good[:len(good) // 2]),
-                     os.path.join(self.work, "missing.zip")):
-            self.assertFalse(db.restore_backup(path))
-            self.assertEqual(self.snapshot(), before)
+        def make(name, **entries):
+            with zipfile.ZipFile(self.work + "/" + name, "w") as z:
+                for entry, content in entries.items(): z.writestr(entry.replace("__", ".").replace("_", "-"), content)
+            return self.work + "/" + name
+        for path in (make("unrelated.zip", holiday__txt="hi"),
+                     make("damaged.zip", flipstack_backup__json='{"version": 2}', flipstack__db="garbage"),
+                     make("no-db.zip", flipstack_backup__json='{"version": 2}', settings__json="{}"),
+                     make("newer.zip", flipstack_backup__json='{"version": 3}', flipstack__db="x"),
+                     write(self.work + "/cut.zip", good[:len(good) // 2]),
+                     self.work + "/missing.zip"):
+            with self.subTest(path):
+                self.assertFalse(db.restore_backup(path))
+                self.assertEqual(self.state(), before)
 
     def test_failure_halfway_is_undone(self):
-        fname = self.make_library()
+        deck = self.make_library()
         backup = db.create_backup()
-        db.add_card_to_deck(fname, "added", "later")
-        before = self.snapshot()
+        db.add_card_to_deck(deck, "added", "later")
+        before = self.state()
         real_rename = os.rename
         def failing_rename(src, dst):
-            if os.path.basename(dst) == "history.json" and "/new/" in src: raise OSError("boom")
+            if os.path.basename(dst) == "settings.json" and "/new/" in src: raise OSError("boom")
             real_rename(src, dst)
         with mock.patch.object(db.os, "rename", failing_rename):
             self.assertFalse(db.restore_backup(backup))
-        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.state(), before)
+        self.make_deck("Still works")
+
+    def test_replacing_a_damaged_library(self):
+        self.make_library()
+        before = self.state()
+        backup = db.create_backup()
+        db.close_library()
+        write(db.DB_FILE, b"garbage")
+        write(db.DB_FILE + "-journal", b"leftover")
+        with self.assertRaises(db.LibraryError): db.open_library()
+        self.assertTrue(db.restore_backup(backup))
+        self.assertEqual(read(db.DB_FILE + ".damaged"), b"garbage")
+        os.remove(db.DB_FILE + ".damaged")
+        self.assertEqual(self.state(), before)
+
+    def test_unfinished_write_does_not_leak_into_the_restored_library(self):
+        # After a crash, SQLite uses the leftover journal to undo the unfinished write.
+        # Next to a different database, that would overwrite good pages with old ones.
+        deck = self.make_deck("Deck", 300)
+        backup = db.create_backup()
+        for _ in range(20): db.add_card_to_deck(deck, "later " * 500, "x")
+        db._conn.execute("PRAGMA cache_size = 1")
+        db._conn.execute("UPDATE cards SET front = 'unfinished ' || front")
+        journal = read(db.DB_FILE + "-journal")
+        self.assertGreater(len(journal), 4096)
+        db.close_library()
+        write(db.DB_FILE, b"garbage")
+        write(db.DB_FILE + "-journal", journal)
+
+        self.assertTrue(db.restore_backup(backup))
+        db.close_library()
+        db.open_library()
+        self.assertEqual([c["front"] for c in db.load_deck(deck)], [f"q{i}" for i in range(300)])
 
     def test_entries_outside_the_data_folder_are_ignored(self):
-        evil = os.path.join(self.work, "evil.zip")
-        with zipfile.ZipFile(evil, "w") as z:
-            z.writestr(db.BACKUP_MANIFEST, "{}")
-            z.writestr("decks/ok.json", "[]")
+        with zipfile.ZipFile(db.create_backup(), "a") as z:
             z.writestr("../escaped.json", "x")
-            z.writestr("decks/../../escaped.json", "x")
-        self.assertTrue(db.restore_backup(evil))
+            z.writestr("assets/../../escaped.json", "x")
+            path = z.filename
+        self.assertTrue(db.restore_backup(path))
         self.assertFalse(os.path.exists(os.path.join(DATA_HOME, "escaped.json")))
-        self.assertEqual(db.get_all_decks(), ["ok.json"])
+
+
+class Export(DataTest):
+    def test_json(self):
+        deck = db.create_empty_deck("Deck")
+        db.add_card_to_deck(deck, "q", "ñ", None, None, ["t"], "h")
+        self.assertTrue(db.export_deck_to_json(deck, self.work + "/x.json"))
+        card = json.loads(read(self.work + "/x.json"))[0]
+        self.assertEqual(card, {"id": str(db.load_deck(deck)[0]["id"]), "front": "q", "back": "ñ", "image": None,
+                                "audio": None, "tags": ["t"], "hint": "h", "bucket": 0, "next_review": None,
+                                "miss_streak": 0, "suspended": False})
+        self.assertFalse(db.export_deck_to_json(deck, self.work + "/missing/x.json"))
+
+
+class Packaging(unittest.TestCase):
+    def test_every_module_is_installed(self):
+        # A module missing from this list would make the AppImage crash at startup
+        config = read(os.path.join(ROOT, "pyproject.toml")).decode()
+        listed = json.loads(config.split("py-modules = ")[1].split("\n")[0])
+        self.assertEqual(sorted(listed), sorted(f[:-3] for f in os.listdir(ROOT) if f.endswith(".py")))
 
 
 class StorageLocation(unittest.TestCase):
@@ -202,7 +360,7 @@ class StorageLocation(unittest.TestCase):
         self.app = tempfile.mkdtemp(prefix="flipstack-app-")
         self.addCleanup(shutil.rmtree, self.home)
         self.addCleanup(shutil.rmtree, self.app)
-        shutil.copy(os.path.join(ROOT, "data_engine.py"), self.app)
+        for module in ("data_engine.py", "old_library.py"): shutil.copy(os.path.join(ROOT, module), self.app)
 
     @unittest.skipIf(os.geteuid() == 0, "root can write everywhere")
     def test_read_only_install_uses_the_home_folder(self):
@@ -216,32 +374,6 @@ class StorageLocation(unittest.TestCase):
     def test_flatpak(self):
         self.assertEqual(self.location(self.app, FLATPAK_ID="x", XDG_DATA_HOME=self.home + "/data"),
                          os.path.join(self.home, "data/flipstack"))
-
-
-class RenameDeck(DataTest):
-    def test_moves_category_and_history(self):
-        fname = self.make_deck("Old")
-        db.set_deck_category(fname, "Biology")
-        db.log_review(fname, 3)
-        new = db.rename_deck(fname, "New")
-        self.assertEqual(db.get_all_decks(), [new])
-        self.assertEqual(db.get_deck_category(new), "Biology")
-        self.assertEqual(len(db.get_deck_history(new)), 1)
-
-    def test_refuses_taken_or_unusable_names(self):
-        a, b = self.make_deck("A", 1), self.make_deck("B", 2)
-        self.assertIsNone(db.rename_deck(a, "B"))
-        self.assertIsNone(db.rename_deck(a, "???"))
-        self.assertEqual((len(db.load_deck(a)), len(db.load_deck(b))), (1, 2))
-
-    def test_open_session_does_not_bring_the_old_deck_back(self):
-        fname = self.make_deck("Old")
-        card_id = db.load_deck(fname)[0]["id"]
-        new = db.rename_deck(fname, "New")
-        db.update_card_progress(fname, card_id, 3)
-        db.edit_card(fname, card_id, "x", "y")
-        db.delete_card(fname, card_id)
-        self.assertEqual(db.get_all_decks(), [new])
 
 
 class AnkiImport(DataTest):
@@ -275,7 +407,7 @@ class AnkiImport(DataTest):
                               {"0": "cat.png", "1": "my dog.png"}, {"0": b"them", "1": b"dog!"})
         self.assertTrue(db.import_anki_apkg(path, "deck"))
         self.assertEqual(read(db.get_asset_path("cat.png")), b"mine")
-        cat, dog, other = db.load_deck("deck.json")
+        cat, dog, other = db.load_deck(db.get_decks()[0]["id"])
         self.assertEqual(read(db.get_asset_path(cat["image"])), b"them")
         self.assertEqual(read(db.get_asset_path(dog["image"])), b"dog!")
         self.assertIsNone(other["image"])
@@ -284,27 +416,30 @@ class AnkiImport(DataTest):
         # Such packages have a placeholder in .anki2 and the real cards in .anki21
         path = self.make_apkg([("q", "a")], {}, {"collection.anki2": "placeholder"}, "collection.anki21")
         self.assertTrue(db.import_anki_apkg(path, "deck"))
-        self.assertEqual(db.load_deck("deck.json")[0]["front"], "q")
+        self.assertEqual(db.load_deck(db.get_decks()[0]["id"])[0]["front"], "q")
 
     def test_compressed_format_is_reported(self):
         path = self.make_apkg([("Please update", "")], {}, {"collection.anki21b": "compressed"})
         with self.assertRaises(db.UnsupportedAnkiFormat):
             db.import_anki_apkg(path, "deck")
-        self.assertEqual(db.get_all_decks(), [])
+        self.assertEqual(db.get_decks(), [])
 
 
 class CsvImport(DataTest):
     def imported(self, content):
         path = write(os.path.join(self.work, "x.csv"), content)
         if not db.import_csv(path, "imported"): return None
-        return [(c["front"], c["back"]) for c in db.load_deck("imported.json")]
+        deck_id = db.get_decks()[-1]["id"]
+        cards = [(c["front"], c["back"]) for c in db.load_deck(deck_id)]
+        db.delete_deck(deck_id)
+        return cards
 
     def test_reads_its_own_export(self):
         cards = [("Hello, world", "line 1\nline 2; more"), ('say "hi"', "a\tb"), ("ñandú", "日本語"), ("1,5", "x")]
-        fname = db.create_empty_deck("Original")
-        for front, back in cards: db.add_card_to_deck(fname, front, back)
+        deck_id = db.create_empty_deck("Original")
+        for front, back in cards: db.add_card_to_deck(deck_id, front, back)
         path = os.path.join(self.work, "export.csv")
-        self.assertTrue(db.export_deck_to_csv(fname, path))
+        self.assertTrue(db.export_deck_to_csv(deck_id, path))
         self.assertEqual(self.imported(read(path)), cards)
 
     def test_delimiters(self):
@@ -317,20 +452,18 @@ class CsvImport(DataTest):
         }.items():
             with self.subTest(content):
                 self.assertEqual(self.imported(content), expected)
-                db.delete_deck("imported.json")
 
     def test_stray_quotes_do_not_swallow_the_file(self):
         self.assertEqual(self.imported('"unclosed,a\nb,c\n"d" e,f\n'), [("unclosed", "a"), ("b", "c"), ('d" e', "f")])
 
     def test_encodings(self):
         self.assertEqual(self.imported("\ufeffaño,year".encode("utf-8")), [("año", "year")])
-        db.delete_deck("imported.json")
         self.assertEqual(self.imported("año,year".encode("latin-1")), [("año", "year")])
 
     def test_file_without_cards(self):
         for content in ("", "just text\n", "front only,\n"):
             self.assertIsNone(self.imported(content))
-        self.assertEqual(db.get_all_decks(), [])
+        self.assertEqual(db.get_decks(), [])
 
 
 if __name__ == "__main__":

@@ -121,7 +121,8 @@ or
 ## 🛠️ Project Structure
 
 * `main.py`: The entry point and main window logic.
-* `data_engine.py`: Handles database operations (JSON), imports, and the SRS algorithm.
+* `data_engine.py`: Handles the SQLite database, imports, backups, and the SRS algorithm.
+* `old_library.py`: Reads the JSON files used by earlier versions, to convert old libraries and backups.
 * `study_session.py`: The logic for the flashcard review screen.
 * `dashboard_view.py`: The "Home" screen with the heatmap and stats.
 * `performance_view.py`: The "Performance" screen displaying stats for individual decks.
@@ -132,9 +133,11 @@ or
   * `assets/screenshots/`: Images used in the README and AppStream metadata.
 * `tests/`: Automated tests.
 * `user_data/`: Contains all user-generated content when running from source (Ignored by Git). Installed versions use `~/.local/share/flipstack` instead.
-  * `user_data/decks/`: Flashcard data stored as JSON files.
+  * `user_data/flipstack.db`: Decks, cards, categories, and review history (SQLite).
+  * `user_data/settings.json`: App settings.
   * `user_data/assets/`: Media files (images/audio) attached to user flashcards.
-  * `user_data/backups/`: Automatic backups (*.zip) of the user database.
+  * `user_data/backups/`: Backups (*.zip) made with **Backup Data**, and automatically before restoring or converting a library.
+  * `user_data/before-sqlite/`: The original JSON files, kept after converting an old library.
 
 ## 🤝 Contributing
 

@@ -20,6 +20,42 @@ import deck_editor
 import performance_view 
 import dashboard_view 
 
+def choose_backup(parent, callback):
+    """Asks for a backup ZIP and calls callback(path), unless it's cancelled."""
+    d = Gtk.FileDialog(title="Choose a Backup")
+    f_zip = Gtk.FileFilter(); f_zip.set_name("FlipStack Backup"); f_zip.add_pattern("*.zip")
+    filters = Gio.ListStore.new(Gtk.FileFilter); filters.append(f_zip)
+    d.set_filters(filters)
+    d.set_initial_folder(Gio.File.new_for_path(db.BACKUP_DIR))
+    def on_open(d, res):
+        try: f = d.open_finish(res)
+        except GLib.Error: return # Cancelled
+        if f and f.get_path(): callback(f.get_path())
+    d.open(parent, None, on_open)
+
+class LibraryErrorWindow(Adw.ApplicationWindow):
+    """Shown instead of the main window when the library can't be opened."""
+    def __init__(self, app, error):
+        super().__init__(application=app, title="FlipStack")
+        self.set_default_size(600, 450)
+        self.page = Adw.StatusPage(icon_name="dialog-warning-symbolic", title="Couldn't Open Your Library")
+        self.page.set_description(GLib.markup_escape_text(f"{error}\n\nYour data is in {db.BASE_DIR}"))
+        if error.is_damaged:
+            btn = Gtk.Button(label="Restore Backup…", halign=Gtk.Align.CENTER, css_classes=["pill", "suggested-action"])
+            btn.connect("clicked", lambda b: choose_backup(self, self.restore_from))
+            self.page.set_child(btn)
+        view = Adw.ToolbarView(content=self.page)
+        view.add_top_bar(Adw.HeaderBar())
+        self.set_content(view)
+
+    def restore_from(self, path):
+        if db.restore_backup(path):
+            FlipStackWindow(self.get_application()).present() # First, or the app would quit
+            self.destroy()
+        else:
+            self.page.set_title("Restore Failed")
+            self.page.set_description("That file isn't a usable FlipStack backup. You can try another one.")
+
 class FlipStackWindow(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="FlipStack")
@@ -270,7 +306,7 @@ class FlipStackWindow(Adw.ApplicationWindow):
             action.connect("activate", lambda a, p, cb=callback: cb(None))
             self.add_action(action)
 
-        # Deck Context Actions (Parameterized with Filename)
+        # Deck Context Actions (Parameterized with the deck ID)
         deck_actions = [
             ('deck_stats', self.on_action_deck_stats),
             ('deck_edit', self.on_action_deck_edit),
@@ -280,8 +316,8 @@ class FlipStackWindow(Adw.ApplicationWindow):
             ('deck_delete', self.on_action_deck_delete)
         ]
         for name, callback in deck_actions:
-            # "s" means it expects a string parameter
-            action = Gio.SimpleAction.new(name, GLib.VariantType.new("s"))
+            # "x" means it expects a whole number: the deck's ID
+            action = Gio.SimpleAction.new(name, GLib.VariantType.new("x"))
             action.connect("activate", callback)
             self.add_action(action)
 
@@ -304,23 +340,23 @@ class FlipStackWindow(Adw.ApplicationWindow):
 
     # --- ACTION HANDLERS FOR DECK MENU ---
     def on_action_deck_stats(self, action, param):
-        self.open_stats_view(param.get_string())
+        self.open_stats_view(param.get_int64())
 
     def on_action_deck_edit(self, action, param):
-        self.open_editor(param.get_string())
+        self.open_editor(param.get_int64())
 
     def on_action_deck_move(self, action, param):
-        self.on_move_deck(param.get_string())
+        self.on_move_deck(param.get_int64())
 
     def on_action_deck_rename(self, action, param):
-        self.on_rename_deck(param.get_string())
+        self.on_rename_deck(param.get_int64())
 
     def on_action_deck_export(self, action, param):
         # Direct export for specific deck
-        self.save_export_file(param.get_string())
+        self.save_export_file(param.get_int64())
 
     def on_action_deck_delete(self, action, param):
-        self.on_delete_deck(param.get_string())
+        self.on_delete_deck(param.get_int64())
 
     # --- HELPERS ---
 
@@ -441,31 +477,30 @@ class FlipStackWindow(Adw.ApplicationWindow):
         self.split_view.set_show_content(True)
 
     def on_deck_selected(self, lb, row): 
-        if row and hasattr(row, '_filename'): 
-            self.open_study_session(row._filename)
+        if row and hasattr(row, '_deck_id'):
+            self.open_study_session(row._deck_id)
             # FIX: Use set_show_content(True) here too
             self.split_view.set_show_content(True)
 
-    def open_study_session(self, fname):
-        deck_name = fname.replace(".json", "").replace("_", " ").title()
-        n = f"study_{fname}"
+    def open_study_session(self, deck_id):
+        n = f"study_{deck_id}"
         if e := self.content_stack.get_child_by_name(n): self.content_stack.remove(e)
-        session = study_session.StudySession(fname, self.handle_session_nav)
+        session = study_session.StudySession(deck_id, self.handle_session_nav)
         self.content_stack.add_named(session, n)
         self.content_stack.set_visible_child_name(n)
         session.focus_card() # Otherwise the keyboard still controls the sidebar
-        self.content_page.set_title(deck_name)
+        self.content_page.set_title(db.get_deck(deck_id)["name"])
 
     def handle_session_nav(self, action, data):
         if action == "close": self.on_dashboard_clicked(None)
         elif action == "stats":
             view = self.content_stack.get_visible_child()
-            fname = view.filename
-            n = f"stats_{fname}"
+            deck_id = view.deck_id
+            n = f"stats_{deck_id}"
             if e := self.content_stack.get_child_by_name(n): self.content_stack.remove(e)
-            self.content_stack.add_named(performance_view.PerformanceView(fname, data, self.go_back_to_dashboard), n)
+            self.content_stack.add_named(performance_view.PerformanceView(deck_id, data, self.go_back_to_dashboard), n)
             self.content_stack.set_visible_child_name(n)
-            self.content_page.set_title("Stats: " + fname.replace(".json", ""))
+            self.content_page.set_title("Stats: " + db.get_deck(deck_id)["name"])
 
     def go_back_to_dashboard(self):
         self.on_dashboard_clicked(None)
@@ -474,18 +509,15 @@ class FlipStackWindow(Adw.ApplicationWindow):
     def refresh_sidebar(self, search_query=""):
         while child := self.deck_list.get_first_child(): self.deck_list.remove(child)
         
-        all_files = db.get_all_decks()
+        all_decks = db.get_decks()
         cats = db.get_categories()
-        if "Uncategorized" not in cats: cats.append("Uncategorized")
         
         if search_query:
-            all_files = [f for f in all_files if search_query.lower() in f.lower().replace("_", " ")]
+            all_decks = [d for d in all_decks if search_query.lower() in d["name"].lower()]
 
         grouped = {c: [] for c in cats}
-        for f in all_files:
-            c = db.get_deck_category(f)
-            target = c if c in grouped else "Uncategorized"
-            grouped[target].append(f)
+        for deck in all_decks:
+            grouped[deck["category"]].append(deck)
             
         sorted_cats = sorted([c for c in cats if c != "Uncategorized"], key=self.natural_sort_key)
         sorted_cats.insert(0, "Uncategorized")
@@ -536,15 +568,15 @@ class FlipStackWindow(Adw.ApplicationWindow):
             self.deck_list.append(row_cat)
             
             # Decks
-            decks.sort(key=self.natural_sort_key)
-            for fname in decks:
-                deck_name = fname.replace(".json", "").replace("_", " ").title()
+            decks.sort(key=lambda d: self.natural_sort_key(d["name"]))
+            for deck in decks:
+                deck_id, deck_name = deck["id"], deck["name"]
                 display_name = deck_name
                 if len(deck_name) > 23:
                     display_name = deck_name[:20] + "..."
                 
                 row = Gtk.ListBoxRow()
-                row._filename = fname
+                row._deck_id = deck_id
                 
                 box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3, margin_top=6, margin_bottom=6, margin_start=12, margin_end=6)
                 
@@ -561,7 +593,7 @@ class FlipStackWindow(Adw.ApplicationWindow):
                 # ... (Label logic) ...
                 vbox.append(lbl)
                 
-                mastery = db.get_deck_mastery(fname)
+                mastery = deck["mastery"]
                 if mastery > 0:
                     bar = Gtk.LevelBar(min_value=0, max_value=1.0, value=mastery)
                     bar.set_size_request(140, 2) # Keep the bar small/fixed if you like
@@ -576,27 +608,27 @@ class FlipStackWindow(Adw.ApplicationWindow):
                 
                 def append_deck_item(m, label, action_name, arg, icon):
                     item = Gio.MenuItem.new(label, f"win.{action_name}")
-                    item.set_action_and_target_value(f"win.{action_name}", GLib.Variant.new_string(arg))
+                    item.set_action_and_target_value(f"win.{action_name}", GLib.Variant.new_int64(arg))
                     item.set_icon(Gio.ThemedIcon.new(icon))
                     m.append_item(item)
 
                 # 1. View Stats
-                append_deck_item(menu, "View Stats", "deck_stats", fname, "power-profile-performance-symbolic")
+                append_deck_item(menu, "View Stats", "deck_stats", deck_id, "power-profile-performance-symbolic")
                 # 2. Edit Deck
-                append_deck_item(menu, "Edit Deck", "deck_edit", fname, "document-edit-symbolic")
+                append_deck_item(menu, "Edit Deck", "deck_edit", deck_id, "document-edit-symbolic")
 
                 # 3. --- NEW: Move Deck ---
-                append_deck_item(menu, "Move Category", "deck_move", fname, "folder-symbolic")
+                append_deck_item(menu, "Move Category", "deck_move", deck_id, "folder-symbolic")
                 # ----------------------
 
                 # 4. Rename
-                append_deck_item(menu, "Rename", "deck_rename", fname, "document-properties-symbolic")
+                append_deck_item(menu, "Rename", "deck_rename", deck_id, "document-properties-symbolic")
                 # 5. Export
-                append_deck_item(menu, "Export Deck", "deck_export", fname, "document-save-symbolic")
+                append_deck_item(menu, "Export Deck", "deck_export", deck_id, "document-save-symbolic")
                 
                 # 6. Delete (Separate section)
                 sec_del = Gio.Menu()
-                append_deck_item(sec_del, "Delete", "deck_delete", fname, "user-trash-symbolic")
+                append_deck_item(sec_del, "Delete", "deck_delete", deck_id, "user-trash-symbolic")
                 menu.append_section(None, sec_del)
 
                 btn_more = Gtk.MenuButton(icon_name="view-more-symbolic", css_classes=["flat"])
@@ -609,8 +641,9 @@ class FlipStackWindow(Adw.ApplicationWindow):
                 row.set_child(box)
                 self.deck_list.append(row)
 
-        for name in db.take_damaged_file_names():
-            self.toast_overlay.add_toast(Adw.Toast.new(f"{name} is damaged and can't be read. A copy was kept next to it."))
+        for message in db.take_notices():
+            # Stays until it's closed, so it can't be missed
+            self.toast_overlay.add_toast(Adw.Toast(title=GLib.markup_escape_text(message), timeout=0))
 
     def show_dashboard_silently(self):
         # Unlike on_dashboard_clicked(), this doesn't force the view to slide
@@ -619,13 +652,13 @@ class FlipStackWindow(Adw.ApplicationWindow):
         self.content_page.set_title("Dashboard")
         self.dash_view.refresh()
 
-    def discard_deck_views(self, fname=None):
+    def discard_deck_views(self, deck_id=None):
         """Closes open study/edit/stats screens of a deck that was renamed or deleted (or of all decks)."""
         prefixes = ("study_", "edit_", "stats_")
         doomed = []
         for page in list(self.content_stack.get_pages()):
             name = page.get_name() or ""
-            if name in [p + fname for p in prefixes] if fname else name.startswith(prefixes):
+            if name in [f"{p}{deck_id}" for p in prefixes] if deck_id else name.startswith(prefixes):
                 doomed.append(page.get_child())
         if self.content_stack.get_visible_child() in doomed: self.show_dashboard_silently()
         for child in doomed: self.content_stack.remove(child)
@@ -666,21 +699,21 @@ class FlipStackWindow(Adw.ApplicationWindow):
         if results['decks']:
             has_results = True
             add_header("Decks")
-            for fname in results['decks']:
+            for deck in results['decks']:
                 # RAW TEXT
-                raw_name = fname.replace(".json", "").replace("_", " ").title()
+                raw_name = deck['name']
                 # SAFE TEXT (Escaped)
                 clean_name = GLib.markup_escape_text(raw_name)
                 
                 row = Adw.ActionRow(title=clean_name, subtitle="Open Deck")
                 row.add_suffix(Gtk.Image.new_from_icon_name("folder-open-symbolic"))
                 
-                def open_deck_search(r, f=fname):
-                    self.open_study_session(f)
+                def open_deck_search(r, d=deck['id']):
+                    self.open_study_session(d)
                 
                 btn = Gtk.Button(icon_name="media-playback-start-symbolic", css_classes=["flat"])
                 btn.set_valign(Gtk.Align.CENTER)
-                btn.connect("clicked", lambda b, f=fname: open_deck_search(None, f))
+                btn.connect("clicked", lambda b, d=deck['id']: open_deck_search(None, d))
                 row.add_suffix(btn)
                 self.search_results_list.append(row)
 
@@ -707,13 +740,13 @@ class FlipStackWindow(Adw.ApplicationWindow):
                 btn = Gtk.Button(icon_name="document-edit-symbolic", css_classes=["flat"])
                 btn.set_valign(Gtk.Align.CENTER)
                 # Pass 'res' which now includes 'id' thanks to Step 1
-                btn.connect("clicked", lambda b, f=res['filename'], c=res: self.quick_edit_card(f, c))
+                btn.connect("clicked", lambda b, c=res: self.quick_edit_card(c['deck_id'], c))
                 row.add_suffix(btn)
                 
                 # 2. DOUBLE CLICK -> Edit Deck Screen with Flash
                 ctrl = Gtk.GestureClick()
                 ctrl.set_button(1) # Left click
-                ctrl.connect("pressed", self.on_search_double_click, res['filename'], res['id'])
+                ctrl.connect("pressed", self.on_search_double_click, res['deck_id'], res['id'])
                 row.add_controller(ctrl)
                 
                 self.search_results_list.append(row)
@@ -733,9 +766,9 @@ class FlipStackWindow(Adw.ApplicationWindow):
             safe_query = GLib.markup_escape_text(query)
             self.search_results_list.append(Adw.ActionRow(title="No results found", subtitle=f"No matches for '{safe_query}'"))
 
-    def on_search_double_click(self, gesture, n_press, x, y, filename, card_id):
+    def on_search_double_click(self, gesture, n_press, x, y, deck_id, card_id):
         if n_press == 2:
-            self.open_editor(filename, highlight_id=card_id)
+            self.open_editor(deck_id, highlight_id=card_id)
     
     def on_search_toggled(self, btn):
         # Just toggles visibility, doesn't clear immediately
@@ -761,22 +794,22 @@ class FlipStackWindow(Adw.ApplicationWindow):
         db.save_settings(self.settings)
 
     # --- EDITOR & UTILS ---
-    def open_editor(self, fname, highlight_id=None):
-        n = f"edit_{fname}"
+    def open_editor(self, deck_id, highlight_id=None):
+        n = f"edit_{deck_id}"
         if e := self.content_stack.get_child_by_name(n): self.content_stack.remove(e)
 
         # Pass the highlight_id to the constructor
-        editor = deck_editor.DeckEditor(fname, self.go_back_to_dashboard, highlight_card_id=highlight_id)
+        editor = deck_editor.DeckEditor(deck_id, self.go_back_to_dashboard, highlight_card_id=highlight_id)
         
         self.content_stack.add_named(editor, n)
         self.content_stack.set_visible_child_name(n)
         self.content_page.set_title("Edit Deck")
         self.split_view.set_show_content(True)
 
-    def open_stats_view(self, fname):
-        n = f"stats_{fname}"
+    def open_stats_view(self, deck_id):
+        n = f"stats_{deck_id}"
         if e := self.content_stack.get_child_by_name(n): self.content_stack.remove(e)
-        self.content_stack.add_named(performance_view.PerformanceView(fname, None, self.go_back_to_dashboard), n)
+        self.content_stack.add_named(performance_view.PerformanceView(deck_id, None, self.go_back_to_dashboard), n)
         self.content_stack.set_visible_child_name(n)
         self.content_page.set_title("Performance")
         self.split_view.set_show_content(True)
@@ -804,12 +837,11 @@ class FlipStackWindow(Adw.ApplicationWindow):
         
         def on_r(dlg, r):
             if r == "create" and entry.get_text():
-                name = entry.get_text()
-                name_taken = db.deck_exists(db.deck_filename(name))
-                fname = db.create_empty_deck(name, cats[dd.get_selected()])
+                wanted = entry.get_text().strip()
+                name = db.get_deck(db.create_empty_deck(wanted, cats[dd.get_selected()]))["name"]
                 self.refresh_sidebar()
-                if name_taken:
-                    self.toast_overlay.add_toast(Adw.Toast.new(f"That name is taken. Created “{db.deck_display_name(fname)}” instead."))
+                if wanted and name != wanted:
+                    self.toast_overlay.add_toast(Adw.Toast.new(GLib.markup_escape_text(f"That name is taken. Created “{name}” instead.")))
             dlg.close()
         d.connect("response", on_r)
         d.present()
@@ -832,17 +864,17 @@ class FlipStackWindow(Adw.ApplicationWindow):
         d.connect("response", on_r)
         d.present()
 
-    def on_delete_deck(self, fname):
-        d = Adw.MessageDialog(heading="Delete Deck?", body="This cannot be undone.", transient_for=self)
+    def on_delete_deck(self, deck_id):
+        d = Adw.MessageDialog(heading="Delete Deck?", body="This cannot be undone. Your past reviews still count in the activity heatmap.", transient_for=self)
         d.add_response("cancel", "Cancel")
         d.add_response("delete", "Delete")
         d.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
         def on_r(dlg, r):
             if r=="delete": 
-                db.delete_deck(fname)
+                db.delete_deck(deck_id)
                 self.refresh_sidebar()
                 self.show_dashboard_silently()
-                self.discard_deck_views(fname)
+                self.discard_deck_views(deck_id)
                 
             dlg.close()
             
@@ -862,12 +894,13 @@ class FlipStackWindow(Adw.ApplicationWindow):
         d.connect("response", on_r)
         d.present()
 
-    def on_rename_deck(self, fname):
+    def on_rename_deck(self, deck_id):
         d = Adw.MessageDialog(heading="Rename Deck", transient_for=self)
         d.add_response("cancel", "Cancel")
         d.add_response("rename", "Rename")
         d.set_response_appearance("rename", Adw.ResponseAppearance.SUGGESTED)
-        entry = Gtk.Entry(text=db.deck_display_name(fname))
+        old_name = db.get_deck(deck_id)["name"]
+        entry = Gtk.Entry(text=old_name)
         
         # FIX: Pressing Enter triggers the "rename" response
         entry.connect("activate", lambda w: d.response("rename"))
@@ -875,12 +908,11 @@ class FlipStackWindow(Adw.ApplicationWindow):
         d.set_extra_child(entry)
 
         def on_r(dlg, r):
-            if r=="rename" and entry.get_text():
-                new_fname = db.rename_deck(fname, entry.get_text())
-                if not new_fname:
-                    self.toast_overlay.add_toast(Adw.Toast.new("Couldn't rename: that name is taken or can't be used."))
-                elif new_fname != fname:
-                    self.discard_deck_views(fname) # They still point to the old file
+            if r=="rename" and entry.get_text().strip() not in ("", old_name):
+                if db.rename_deck(deck_id, entry.get_text()):
+                    self.discard_deck_views(deck_id) # They still show the old name
+                else:
+                    self.toast_overlay.add_toast(Adw.Toast.new("Couldn't rename: that name is taken."))
                 self.refresh_sidebar()
             dlg.close()
         d.connect("response", on_r)
@@ -898,13 +930,14 @@ class FlipStackWindow(Adw.ApplicationWindow):
         d.set_extra_child(entry)
         def on_r(dlg, r):
             if r=="rename" and entry.get_text():
-                db.rename_category(old_name, entry.get_text())
+                if not db.rename_category(old_name, entry.get_text()):
+                    self.toast_overlay.add_toast(Adw.Toast.new("Couldn't rename: that name is taken."))
                 self.refresh_sidebar()
             dlg.close()
         d.connect("response", on_r)
         d.present()
 
-    def on_move_deck(self, filename):
+    def on_move_deck(self, deck_id):
         dlg = Adw.MessageDialog(transient_for=self, heading="Move Deck")
         dlg.add_response("cancel", "Cancel")
         dlg.add_response("move", "Move")
@@ -915,7 +948,7 @@ class FlipStackWindow(Adw.ApplicationWindow):
         dropdown = Gtk.DropDown(model=sl)
         
         # Pre-select current category
-        curr = db.get_deck_category(filename)
+        curr = db.get_deck(deck_id)["category"]
         if curr in cats:
             dropdown.set_selected(cats.index(curr))
             
@@ -927,7 +960,7 @@ class FlipStackWindow(Adw.ApplicationWindow):
         def on_resp(d, r):
             if r == "move":
                 selected_cat = cats[dropdown.get_selected()]
-                db.set_deck_category(filename, selected_cat)
+                db.set_deck_category(deck_id, selected_cat)
                 self.refresh_sidebar()
             d.close()
         dlg.connect("response", on_resp)
@@ -936,7 +969,7 @@ class FlipStackWindow(Adw.ApplicationWindow):
     # --- EXPORT / IMPORT / MISC ---
     
     def on_export_clicked(self, btn):
-        all_decks = db.get_all_decks()
+        all_decks = db.get_decks()
         if not all_decks:
             self.toast_overlay.add_toast(Adw.Toast.new("No decks to export."))
             return
@@ -946,7 +979,7 @@ class FlipStackWindow(Adw.ApplicationWindow):
         d.add_response("export", "Export")
         d.set_response_appearance("export", Adw.ResponseAppearance.SUGGESTED)
         
-        display_names = [f.replace(".json", "").replace("_", " ").title() for f in all_decks]
+        display_names = [deck["name"] for deck in all_decks]
         sl = Gtk.StringList.new(display_names)
         dd = Gtk.DropDown(model=sl)
         
@@ -958,19 +991,19 @@ class FlipStackWindow(Adw.ApplicationWindow):
         def on_dialog_response(dlg, res):
             if res == "export":
                 selected_idx = dd.get_selected()
-                filename = all_decks[selected_idx]
+                deck_id = all_decks[selected_idx]["id"]
                 dlg.close()
-                self.save_export_file(filename)
+                self.save_export_file(deck_id)
             else:
                 dlg.close()
                 
         d.connect("response", on_dialog_response)
         d.present()
 
-    def save_export_file(self, source_filename):
+    def save_export_file(self, deck_id):
         if hasattr(Gtk, "FileDialog"):
             d = Gtk.FileDialog()
-            clean_name = source_filename.replace(".json", "")
+            clean_name = db.get_deck(deck_id)["name"].replace("/", "-")
             d.set_initial_name(f"{clean_name}.csv")
 
             filters = Gio.ListStore.new(Gtk.FileFilter)
@@ -984,9 +1017,9 @@ class FlipStackWindow(Adw.ApplicationWindow):
                     if f:
                         dest_path = f.get_path()
                         success = False
-                        if dest_path.endswith(".csv"): success = db.export_deck_to_csv(source_filename, dest_path)
-                        elif dest_path.endswith(".json"): success = db.export_deck_to_json(source_filename, dest_path)
-                        else: dest_path += ".csv"; success = db.export_deck_to_csv(source_filename, dest_path)
+                        if dest_path.endswith(".csv"): success = db.export_deck_to_csv(deck_id, dest_path)
+                        elif dest_path.endswith(".json"): success = db.export_deck_to_json(deck_id, dest_path)
+                        else: dest_path += ".csv"; success = db.export_deck_to_csv(deck_id, dest_path)
                             
                         if success: self.toast_overlay.add_toast(Adw.Toast.new("Export Successful"))
                         else: self.toast_overlay.add_toast(Adw.Toast.new("Export Failed"))
@@ -1004,6 +1037,7 @@ class FlipStackWindow(Adw.ApplicationWindow):
 
     def import_from(self, path):
         name, ext = os.path.splitext(os.path.basename(path))
+        name = name.replace("_", " ")
         importer = {".apkg": db.import_anki_apkg, ".csv": db.import_csv}.get(ext.lower())
         if not importer:
             message = "Import failed: choose a .csv or .apkg file."
@@ -1012,7 +1046,7 @@ class FlipStackWindow(Adw.ApplicationWindow):
                 message = "Import Successful" if importer(path, name) else "Import failed: no cards found in this file."
             except db.UnsupportedAnkiFormat:
                 message = "Import failed: in Anki, export again with “Support older Anki versions” ticked."
-            except OSError as e:
+            except (OSError, db.DatabaseError) as e:
                 print(f"Import failed: {e}")
                 message = "Import failed: the deck couldn't be saved."
         self.refresh_sidebar()
@@ -1023,16 +1057,7 @@ class FlipStackWindow(Adw.ApplicationWindow):
         else: self.toast_overlay.add_toast(Adw.Toast.new("Backup Failed"))
 
     def on_restore_clicked(self, btn):
-        d = Gtk.FileDialog(title="Choose a Backup")
-        f_zip = Gtk.FileFilter(); f_zip.set_name("FlipStack Backup"); f_zip.add_pattern("*.zip")
-        filters = Gio.ListStore.new(Gtk.FileFilter); filters.append(f_zip)
-        d.set_filters(filters)
-        d.set_initial_folder(Gio.File.new_for_path(db.BACKUP_DIR))
-        def on_open(d, res):
-            try: f = d.open_finish(res)
-            except GLib.Error: return # Cancelled
-            if f and f.get_path(): self.confirm_restore(f.get_path())
-        d.open(self, None, on_open)
+        choose_backup(self, self.confirm_restore)
 
     def confirm_restore(self, path):
         d = Adw.MessageDialog(
@@ -1154,7 +1179,7 @@ class FlipStackWindow(Adw.ApplicationWindow):
             db.create_tutorial_deck()
             self.refresh_sidebar()
 
-    def quick_edit_card(self, filename, card_data):
+    def quick_edit_card(self, deck_id, card_data):
         # We can leverage the DeckEditor logic by instantiating it temporarily
         # or we can simply use the deck_editor module if we refactored it. 
         # Since we didn't refactor DeckEditor.show_card_dialog to be static, 
@@ -1162,7 +1187,7 @@ class FlipStackWindow(Adw.ApplicationWindow):
         
         # 1. Create a dummy editor instance (we won't add it to the UI)
         # We pass a dummy callback because we won't use the back button
-        temp_editor = deck_editor.DeckEditor(filename, lambda: None)
+        temp_editor = deck_editor.DeckEditor(deck_id, lambda: None)
         
         # 2. Hack: The editor needs to find the 'root' for the dialog. 
         # Since temp_editor isn't in the widget tree, get_root() returns None.
@@ -1178,7 +1203,7 @@ class FlipStackWindow(Adw.ApplicationWindow):
         d.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
         
         # Load full card to get tags/images/etc (search results might be partial)
-        full_deck = db.load_deck(filename)
+        full_deck = db.load_deck(deck_id)
         full_card = next((c for c in full_deck if c["id"] == card_data["id"]), None)
         if not full_card: return # Should not happen
 
@@ -1213,7 +1238,12 @@ class FlipStackApp(Adw.Application):
         super().__init__(application_id="io.github.dagaza.FlipStack", flags=0)
     def do_activate(self):
         win = self.props.active_window
-        if not win: win = FlipStackWindow(self)
+        if not win:
+            try:
+                db.open_library()
+                win = FlipStackWindow(self)
+            except db.LibraryError as e:
+                win = LibraryErrorWindow(self, e)
         win.present()
 
 if __name__ == "__main__":

@@ -14,9 +14,9 @@ gi.require_version('Pango', '1.0')
 from gi.repository import Gtk, Adw, Gdk, Gio, GLib, GObject, Pango
 
 class StudySession(Gtk.Box):
-    def __init__(self, filename, navigation_callback=None):
+    def __init__(self, deck_id, navigation_callback=None):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
-        self.filename = filename
+        self.deck_id = deck_id
         self.nav_callback = navigation_callback 
         self.session_id = str(uuid.uuid4())
         
@@ -82,7 +82,7 @@ class StudySession(Gtk.Box):
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
     def build_ui(self):
-        deck_name = self.filename.replace(".json", "").replace("_", " ").title()
+        deck_name = db.get_deck(self.deck_id)["name"]
         
         # FIX: Reduced margins for mobile
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
@@ -138,7 +138,7 @@ class StudySession(Gtk.Box):
         self.card_stack = Gtk.Stack(); self.card_stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT); self.card_stack.set_size_request(300, 445); center.append(self.card_stack)
    
     def load_cards(self):
-        all_cards = db.load_deck(self.filename)
+        all_cards = db.load_deck(self.deck_id)
         self.total_cards_in_deck = len(all_cards) # <--- NEW: Track total size
         self.known_ids = {c["id"] for c in all_cards}
         if self.is_cram_mode: self.cards = all_cards; random.shuffle(self.cards)
@@ -153,7 +153,7 @@ class StudySession(Gtk.Box):
         (load_cards() would drop the cards rated so far, so current_index would
         point further ahead and skip cards.)
         """
-        saved = {c["id"]: c for c in db.load_deck(self.filename)}
+        saved = {c["id"]: c for c in db.load_deck(self.deck_id)}
         done = [saved[c["id"]] for c in self.cards[:self.current_index] if c["id"] in saved]
         left = [saved[c["id"]] for c in self.cards[self.current_index:] if c["id"] in saved]
         new = [c for c in saved.values() if c["id"] not in self.known_ids]
@@ -417,7 +417,7 @@ class StudySession(Gtk.Box):
         elif rating == 1: self.session_stats["miss"] += 1
         
         if not self.is_cram_mode: 
-            is_leech = db.update_card_progress(self.filename, self.cards[self.current_index]["id"], rating, self.session_id, self.hint_used)
+            is_leech = db.update_card_progress(self.cards[self.current_index]["id"], rating, self.session_id, self.hint_used)
             if is_leech and self.get_root():
                 self.get_root().get_content().add_toast(Adw.Toast.new("Card suspended after 8 misses in a row. You can unsuspend it in Edit Deck."))
             
@@ -615,8 +615,8 @@ class StudySession(Gtk.Box):
                 tags = [t.strip() for t in ent_tags.get_text().split(",") if t.strip()]
                 hint_val = th.get_text().strip()
                 if f and b:
-                    if mode == "add": db.add_card_to_deck(self.filename, f, b, self.temp_img, self.temp_aud, tags, hint_val)
-                    else: db.edit_card(self.filename, card["id"], f, b, self.temp_img, self.temp_aud, tags, card.get("suspended", False), hint_val)
+                    if mode == "add": db.add_card_to_deck(self.deck_id, f, b, self.temp_img, self.temp_aud, tags, hint_val)
+                    else: db.edit_card(card["id"], f, b, self.temp_img, self.temp_aud, tags, card.get("suspended", False), hint_val)
                     self.sync_cards(); self.refresh_view()
             
             # --- UNLOCK LOGIC ---
