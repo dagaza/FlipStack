@@ -245,15 +245,15 @@ class RenameDeck(DataTest):
 
 
 class AnkiImport(DataTest):
-    def make_apkg(self, notes, media, files):
-        db_file = os.path.join(self.work, "collection.anki2")
+    def make_apkg(self, notes, media, files, collection="collection.anki2"):
+        db_file = os.path.join(self.work, collection)
         conn = sqlite3.connect(db_file)
         conn.execute("CREATE TABLE notes (flds TEXT)")
         conn.executemany("INSERT INTO notes VALUES (?)", [("\x1f".join(n),) for n in notes])
         conn.commit(); conn.close()
         path = os.path.join(self.work, "deck.apkg")
         with zipfile.ZipFile(path, "w") as z:
-            z.write(db_file, "collection.anki2")
+            z.write(db_file, collection)
             z.writestr("media", json.dumps(media))
             for name, content in files.items(): z.writestr(name, content)
         return path
@@ -279,6 +279,58 @@ class AnkiImport(DataTest):
         self.assertEqual(read(db.get_asset_path(cat["image"])), b"them")
         self.assertEqual(read(db.get_asset_path(dog["image"])), b"dog!")
         self.assertIsNone(other["image"])
+
+    def test_current_anki_with_support_for_older_versions(self):
+        # Such packages have a placeholder in .anki2 and the real cards in .anki21
+        path = self.make_apkg([("q", "a")], {}, {"collection.anki2": "placeholder"}, "collection.anki21")
+        self.assertTrue(db.import_anki_apkg(path, "deck"))
+        self.assertEqual(db.load_deck("deck.json")[0]["front"], "q")
+
+    def test_compressed_format_is_reported(self):
+        path = self.make_apkg([("Please update", "")], {}, {"collection.anki21b": "compressed"})
+        with self.assertRaises(db.UnsupportedAnkiFormat):
+            db.import_anki_apkg(path, "deck")
+        self.assertEqual(db.get_all_decks(), [])
+
+
+class CsvImport(DataTest):
+    def imported(self, content):
+        path = write(os.path.join(self.work, "x.csv"), content)
+        if not db.import_csv(path, "imported"): return None
+        return [(c["front"], c["back"]) for c in db.load_deck("imported.json")]
+
+    def test_reads_its_own_export(self):
+        cards = [("Hello, world", "line 1\nline 2; more"), ('say "hi"', "a\tb"), ("ñandú", "日本語"), ("1,5", "x")]
+        fname = db.create_empty_deck("Original")
+        for front, back in cards: db.add_card_to_deck(fname, front, back)
+        path = os.path.join(self.work, "export.csv")
+        self.assertTrue(db.export_deck_to_csv(fname, path))
+        self.assertEqual(self.imported(read(path)), cards)
+
+    def test_delimiters(self):
+        for content, expected in {
+            "a,b\nc,d\n": [("a", "b"), ("c", "d")],
+            "Hello, you;Hola, tu\nbye;adios\n": [("Hello, you", "Hola, tu"), ("bye", "adios")],
+            "Hello, you;Hola\n": [("Hello, you", "Hola")],
+            "Hello, you\tHola, tu\r\nbye\tadios\r\n": [("Hello, you", "Hola, tu"), ("bye", "adios")],
+            "front,back,tags\nq; r,a,t\n": [("front", "back"), ("q; r", "a")],
+        }.items():
+            with self.subTest(content):
+                self.assertEqual(self.imported(content), expected)
+                db.delete_deck("imported.json")
+
+    def test_stray_quotes_do_not_swallow_the_file(self):
+        self.assertEqual(self.imported('"unclosed,a\nb,c\n"d" e,f\n'), [("unclosed", "a"), ("b", "c"), ('d" e', "f")])
+
+    def test_encodings(self):
+        self.assertEqual(self.imported("\ufeffaño,year".encode("utf-8")), [("año", "year")])
+        db.delete_deck("imported.json")
+        self.assertEqual(self.imported("año,year".encode("latin-1")), [("año", "year")])
+
+    def test_file_without_cards(self):
+        for content in ("", "just text\n", "front only,\n"):
+            self.assertIsNone(self.imported(content))
+        self.assertEqual(db.get_all_decks(), [])
 
 
 if __name__ == "__main__":

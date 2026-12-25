@@ -1,6 +1,7 @@
 import json
 import os
 import csv
+import io
 import datetime
 import html
 import shutil
@@ -628,47 +629,54 @@ def format_text(text):
     return text
 
 # --- IMPORTERS ---
-def import_csv(path, name):
-    cards = []
-    if not path or not os.path.exists(path): return False
-    encodings = ['utf-8-sig', 'utf-8', 'latin-1']
-    delimiters = [',', ';', '\t']
-    for enc in encodings:
+def _parse_csv(text):
+    """Returns the rows of a CSV file, working out which delimiter it uses."""
+    def parse(delimiter):
         try:
-            with open(path, "r", encoding=enc) as f:
-                lines = f.readlines()
-                if not lines: continue
-                first = lines[0]
-                best_delim = ','
-                for d in delimiters:
-                    if d in first:
-                        best_delim = d
-                        break
-                parsed_cards = []
-                for line in lines:
-                    line = line.strip()
-                    if not line: continue
-                    parts = line.split(best_delim)
-                    if len(parts) >= 2:
-                        front = parts[0].strip().strip('"')
-                        back = parts[1].strip().strip('"')
-                        if front and back:
-                            parsed_cards.append({
-                                "id": str(datetime.datetime.now().timestamp())+str(len(parsed_cards)), 
-                                "front": front, "back": back,
-                                "bucket": 0, "suspended": False,
-                                "hint": ""
-                            })
-                if parsed_cards:
-                    cards = parsed_cards
-                    break
-        except Exception:
-            continue
-    if cards:
-        fname = create_empty_deck(name)
-        save_deck(fname, cards)
-        return True
-    return False
+            return list(csv.reader(io.StringIO(text, newline=""), delimiter=delimiter, strict=True))
+        except csv.Error:
+            # Stray quotes, e.g. '"foo" bar, baz'. Treat them as plain text, or one
+            # unclosed quote would swallow the rest of the file.
+            rows = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter, quoting=csv.QUOTE_NONE)
+            return [[field.strip().strip('"') for field in row] for row in rows]
+
+    def score(delimiter, rows):
+        widths = [len(r) for r in rows if r]
+        return (sum(w >= 2 for w in widths),                   # Splits the most rows,
+                -len(set(widths)),                             # into the same number of columns,
+                -text.count(delimiter + " ") / max(text.count(delimiter), 1)) # and isn't just punctuation
+
+    candidates = [(d, parse(d)) for d in (",", ";", "\t")]
+    return max(candidates, key=lambda c: score(*c))[1]
+
+def import_csv(path, name):
+    """Creates a deck from the first two columns. Returns False if there are no cards in the file."""
+    try:
+        with open(path, "rb") as f: raw = f.read()
+        try: text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError: text = raw.decode("latin-1")
+        rows = _parse_csv(text)
+    except (OSError, csv.Error) as e:
+        print(f"CSV Import Error: {e}")
+        return False
+
+    cards = []
+    for row in rows:
+        if len(row) < 2: continue
+        front, back = row[0].strip(), row[1].strip()
+        if front and back:
+            cards.append({
+                "id": str(datetime.datetime.now().timestamp())+str(len(cards)),
+                "front": front, "back": back,
+                "bucket": 0, "suspended": False,
+                "hint": ""
+            })
+    if not cards: return False
+    save_deck(create_empty_deck(name), cards)
+    return True
+
+class UnsupportedAnkiFormat(Exception):
+    """The package uses Anki's newer, compressed format."""
 
 def _import_anki_media(extracted_dir):
     """
@@ -693,14 +701,21 @@ def _import_anki_media(extracted_dir):
     return saved
 
 def import_anki_apkg(path, name):
+    """Returns False if there are no cards in the file. Raises UnsupportedAnkiFormat."""
     if not path or not os.path.exists(path): return False
     try:
         with tempfile.TemporaryDirectory() as temp_dir:
             with zipfile.ZipFile(path, 'r') as z:
                 z.extractall(temp_dir)
-            media_names = _import_anki_media(temp_dir)
-            db_path = os.path.join(temp_dir, "collection.anki2")
+            # In newer packages collection.anki2 only holds a "please update Anki" note.
+            # The real cards are in .anki21 (readable) or .anki21b (compressed).
+            if os.path.exists(os.path.join(temp_dir, "collection.anki21b")):
+                raise UnsupportedAnkiFormat()
+            db_path = os.path.join(temp_dir, "collection.anki21")
+            if not os.path.exists(db_path):
+                db_path = os.path.join(temp_dir, "collection.anki2")
             if not os.path.exists(db_path): return False
+            media_names = _import_anki_media(temp_dir)
             conn = sqlite3.connect(db_path)
             cursor = conn.cursor()
             cursor.execute("SELECT flds FROM notes")
@@ -737,6 +752,8 @@ def import_anki_apkg(path, name):
                 fname = create_empty_deck(name)
                 save_deck(fname, cards)
                 return True
+    except UnsupportedAnkiFormat:
+        raise
     except Exception as e:
         print(f"Anki Import Error: {e}")
         return False

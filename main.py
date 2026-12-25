@@ -450,8 +450,10 @@ class FlipStackWindow(Adw.ApplicationWindow):
         deck_name = fname.replace(".json", "").replace("_", " ").title()
         n = f"study_{fname}"
         if e := self.content_stack.get_child_by_name(n): self.content_stack.remove(e)
-        self.content_stack.add_named(study_session.StudySession(fname, self.handle_session_nav), n)
+        session = study_session.StudySession(fname, self.handle_session_nav)
+        self.content_stack.add_named(session, n)
         self.content_stack.set_visible_child_name(n)
+        session.focus_card() # Otherwise the keyboard still controls the sidebar
         self.content_page.set_title(deck_name)
 
     def handle_session_nav(self, action, data):
@@ -995,16 +997,26 @@ class FlipStackWindow(Adw.ApplicationWindow):
         if hasattr(Gtk, "FileDialog"):
             d = Gtk.FileDialog()
             def on_open(d, res):
-                try: 
-                    f = d.open_finish(res)
-                    if f:
-                        path = f.get_path(); name = f.get_basename()
-                        if path.endswith(".apkg"): db.import_anki_apkg(path, name.replace(".apkg",""))
-                        elif path.endswith(".csv"): db.import_csv(path, name.replace(".csv",""))
-                        self.refresh_sidebar()
-                        self.toast_overlay.add_toast(Adw.Toast.new("Import Successful"))
-                except: pass
+                try: f = d.open_finish(res)
+                except GLib.Error: return # Cancelled
+                if f and f.get_path(): self.import_from(f.get_path())
             d.open(self, None, on_open)
+
+    def import_from(self, path):
+        name, ext = os.path.splitext(os.path.basename(path))
+        importer = {".apkg": db.import_anki_apkg, ".csv": db.import_csv}.get(ext.lower())
+        if not importer:
+            message = "Import failed: choose a .csv or .apkg file."
+        else:
+            try:
+                message = "Import Successful" if importer(path, name) else "Import failed: no cards found in this file."
+            except db.UnsupportedAnkiFormat:
+                message = "Import failed: in Anki, export again with “Support older Anki versions” ticked."
+            except OSError as e:
+                print(f"Import failed: {e}")
+                message = "Import failed: the deck couldn't be saved."
+        self.refresh_sidebar()
+        self.toast_overlay.add_toast(Adw.Toast.new(message))
 
     def on_backup_clicked(self, btn):
         if db.create_backup(): self.toast_overlay.add_toast(Adw.Toast.new("Backup Created"))
