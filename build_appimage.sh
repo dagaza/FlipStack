@@ -210,6 +210,9 @@ chmod +x AppDir/AppRun
 # =========================================================
 echo "📦 Phase 4: Packing AppImage..."
 
+# The icon that file managers show for the AppImage itself. It has to be a PNG.
+cp assets/icons/io.github.dagaza.FlipStack.png AppDir/
+
 # We must use appimagetool explicitly now
 ./appimagetool-x86_64.AppImage AppDir "FlipStack-$VERSION-x86_64.AppImage"
 
